@@ -1,4 +1,6 @@
 import * as XLSX from 'xlsx';
+import { jsPDF } from 'jspdf';
+import autoTable from 'jspdf-autotable';
 import {
   Client,
   AssessmentSubmission,
@@ -1334,7 +1336,7 @@ export function exportAnalystReportExcel(options: AnalystExportOptions): void {
  * Professional, clean CSV report export for Analyst / Viewer role.
  * Includes UTF-8 BOM, metadata header comments, clear column labels, and sanitization.
  */
-export function exportAnalystReportCSV(options: AnalystExportOptions): void {
+export function exportAnalystReportCSV(options: AnalystExportOptions): string {
   const { clients, metrics, filters, generatedBy } = options;
   const now = new Date();
   const timestampStr = now.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
@@ -1390,13 +1392,853 @@ export function exportAnalystReportCSV(options: AnalystExportOptions): void {
   ].join(','));
 
   const csvContent = '\uFEFF' + [...metadataLines, headers.map(escapeCSV).join(','), ...rows].join('\r\n');
-  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.setAttribute('href', url);
-  link.setAttribute('download', `GamblePause-Analyst-Data-${now.toISOString().slice(0, 10)}.csv`);
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  if (typeof document !== 'undefined') {
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    link.setAttribute('download', `GamblePause-Analyst-Data-${now.toISOString().slice(0, 10)}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
+  return csvContent;
 }
+
+/**
+ * Helper to compute concise clinical observations from dataset
+ */
+function calculateClinicalObservations(metrics: AnalystExportOptions['metrics'], clients: Client[]): string[] {
+  const total = metrics.totalClients || 0;
+  const observations: string[] = [];
+
+  if (total === 0) {
+    observations.push('No genuine client records match the current filter criteria.');
+    return observations;
+  }
+
+  const completionRate = total > 0 ? Math.round(((metrics.completedClients || 0) / total) * 100) : 0;
+  observations.push(
+    `Pathway Completion Rate: ${completionRate}% (${metrics.completedClients || 0} of ${total} clients) have completed the multi-stage recovery pathway.`
+  );
+
+  const activeCount = metrics.activeClients || 0;
+  observations.push(
+    `Active Caseload: ${activeCount} client${activeCount === 1 ? '' : 's'} (${Math.round((activeCount / total) * 100)}%) are currently progressing through active counselling and assessment intervals.`
+  );
+
+  const overdue = metrics.overdueAssessments || 0;
+  if (overdue > 0) {
+    observations.push(
+      `Operational Priority: ${overdue} client${overdue === 1 ? '' : 's'} (${Math.round((overdue / total) * 100)}%) have assessments overdue, indicating urgent clinical follow-up required by assigned counsellors.`
+    );
+  } else {
+    observations.push('Assessment Adherence: Excellent timely compliance; no clients currently have overdue clinical assessments.');
+  }
+
+  const highRisk = metrics.highRiskCount ?? clients.filter((c) => {
+    const r = (c.riskLevel || '').toLowerCase();
+    return r.includes('high') || r.includes('severe');
+  }).length;
+  if (highRisk > 0) {
+    observations.push(
+      `Risk Stratification: ${highRisk} client${highRisk === 1 ? '' : 's'} (${Math.round((highRisk / total) * 100)}%) present with High or Severe gambling risk profiles requiring intensive relapse-prevention protocols.`
+    );
+  }
+
+  // Geographic concentration
+  const stateCounts: Record<string, number> = {};
+  clients.forEach((c) => {
+    const state = c.state || 'Not specified';
+    stateCounts[state] = (stateCounts[state] || 0) + 1;
+  });
+  const topState = Object.entries(stateCounts).sort((a, b) => b[1] - a[1])[0];
+  if (topState && topState[1] > 0) {
+    observations.push(
+      `Geographic Concentration: Highest regional concentration observed in ${topState[0]} (${topState[1]} clients, ${Math.round((topState[1] / total) * 100)}% of cohort).`
+    );
+  }
+
+  return observations;
+}
+
+/**
+ * Safe client-side PDF file downloader with dual fallback.
+ * Uses doc.save() first, then Blob Object URL to guarantee reliable download in iframe environments.
+ */
+function downloadPdfDocument(doc: jsPDF, filename: string): void {
+  try {
+    doc.save(filename);
+  } catch (err) {
+    console.warn('[PDF Export] Standard doc.save caught, trying Blob URL:', err);
+    try {
+      const blob = doc.output('blob');
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (fallbackErr) {
+      console.error('[PDF Export] Fallback download failed:', fallbackErr);
+      throw new Error('Unable to trigger PDF download in browser.');
+    }
+  }
+}
+
+/**
+ * Professional client-side PDF export for Analyst / Viewer dashboard.
+ * Generates a clean, readable, high-contrast multi-page PDF document with KPI cards,
+ * pathway progression, risk breakdown, observations, and supporting client tables.
+ */
+export async function exportAnalystReportPDF(options: AnalystExportOptions): Promise<void> {
+  const { clients, metrics, filters, generatedBy } = options;
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 14;
+  const contentWidth = pageWidth - margin * 2;
+  const now = new Date();
+  const dateStr = now.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+  const timeStr = now.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
+
+  // 1. Header Banner
+  doc.setFillColor(185, 28, 28); // GamblePause Red
+  doc.rect(margin, 12, contentWidth, 22, 'F');
+
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(14);
+  doc.setFont('helvetica', 'bold');
+  doc.text('GAMBLEPAUSE AFRICA — CLINICAL DATA INTELLIGENCE', margin + 6, 21);
+
+  doc.setFontSize(8);
+  doc.setFont('helvetica', 'normal');
+  doc.text('Authoritative Epidemiological & Recovery Pathway Report | Confidential Clinical Document', margin + 6, 28);
+
+  // Metadata block
+  doc.setTextColor(51, 65, 85);
+  doc.setFontSize(7.5);
+  let y = 39;
+
+  doc.setFont('helvetica', 'bold');
+  doc.text('REPORT DETAILS & FILTER CONTEXT:', margin, y);
+  y += 4;
+
+  doc.setFont('helvetica', 'normal');
+  const details = [
+    `Generated: ${dateStr} at ${timeStr}`,
+    `Generated By: ${generatedBy || 'Authorized Analyst / Viewer'}`,
+    `Reporting Window: ${filters.dateRange || 'All Time'}`,
+    `Status Filter: ${filters.status || 'All'}`,
+    `Risk Tier Filter: ${filters.riskLevel || 'All'}`,
+    `Geographic Scope: ${filters.country || 'All'} / ${filters.state || 'All'}`,
+    `Counsellor Scope: ${filters.counsellor || 'All'}`,
+  ];
+
+  const col1 = details.slice(0, 4);
+  const col2 = details.slice(4);
+  col1.forEach((text, i) => {
+    doc.text(text, margin, y + i * 4);
+  });
+  col2.forEach((text, i) => {
+    doc.text(text, margin + contentWidth / 2, y + i * 4);
+  });
+  y += 18;
+
+  // 2. Executive Key Performance Indicators
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(15, 23, 42);
+  doc.text('1. Executive Key Performance Indicators', margin, y);
+  y += 3;
+
+  const completionRate = metrics.totalClients > 0
+    ? `${Math.round(((metrics.completedClients || 0) / metrics.totalClients) * 100)}%`
+    : '0%';
+
+  const kpiData = [
+    ['Total Enrolled Genuine Clients', String(metrics.totalClients), 'Completed Recovery Pathways', String(metrics.completedClients || 0)],
+    ['Active In-Pathway Caseload', String(metrics.activeClients || 0), 'Pathway Completion Rate', completionRate],
+    ['Assessments Due For Follow-up', String(metrics.assessmentsDueToday || 0), 'Overdue Clinical Assessments', String(metrics.overdueAssessments || 0)],
+    ['Total Assessments Completed', String(metrics.completedAssessments || 0), 'High / Severe Risk Caseload', String(metrics.highRiskCount ?? 0)],
+  ];
+
+  autoTable(doc, {
+    startY: y,
+    head: [['Clinical Metric', 'Value', 'Performance Metric', 'Value']],
+    body: kpiData,
+    theme: 'grid',
+    headStyles: {
+      fillColor: [185, 28, 28],
+      textColor: [255, 255, 255],
+      fontSize: 8,
+      fontStyle: 'bold',
+      halign: 'left',
+    },
+    bodyStyles: {
+      fontSize: 7.5,
+      textColor: [30, 41, 59],
+      cellPadding: 2,
+    },
+    columnStyles: {
+      0: { fontStyle: 'bold', cellWidth: 55 },
+      1: { halign: 'center', cellWidth: 35, fontStyle: 'bold', textColor: [185, 28, 28] },
+      2: { fontStyle: 'bold', cellWidth: 55 },
+      3: { halign: 'center', cellWidth: 37, fontStyle: 'bold', textColor: [16, 185, 129] },
+    },
+    margin: { left: margin, right: margin },
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 7;
+
+  // 3. Clinical Pathway Progression Funnel
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(15, 23, 42);
+  doc.text('2. Clinical Pathway Progression & Funnel Retention', margin, y);
+  y += 3;
+
+  const stageCounts = [0, 0, 0, 0, 0, 0, 0];
+  clients.forEach((c) => {
+    const comp = c.totalAssessmentsCompleted || 0;
+    if (comp === 0) stageCounts[0]++;
+    else if (comp === 1) stageCounts[1]++;
+    else if (comp === 2) stageCounts[2]++;
+    else if (comp === 3) stageCounts[3]++;
+    else if (comp === 4) stageCounts[4]++;
+    else if (comp === 5) stageCounts[5]++;
+    else stageCounts[6]++;
+  });
+
+  const stageNames = [
+    'Stage 1 — Registration & Initial Intake Assessment',
+    'Stage 2 — Diagnostic Screen & Problem Severity',
+    'Stage 3 — GamblePause Problem Severity (GPDS)',
+    'Stage 4 — Bi-Weekly Follow-up Assessment 2',
+    'Stage 5 — Mid-Term Clinical Review Assessment 3',
+    'Stage 6 — Behavioral Maintenance Assessment 4',
+    'Stage 7 — Pathway Completion & Final Discharge Review',
+  ];
+
+  const pathwayData = stageNames.map((name, idx) => {
+    const count = stageCounts[idx];
+    const pct = metrics.totalClients > 0 ? `${Math.round((count / metrics.totalClients) * 100)}%` : '0%';
+    const status = idx === 6 ? 'Discharged' : 'In Progress';
+    return [name, String(count), pct, status];
+  });
+
+  autoTable(doc, {
+    startY: y,
+    head: [['Recovery Pathway Stage', 'Client Count', '% of Cohort', 'Stage Classification']],
+    body: pathwayData,
+    theme: 'striped',
+    headStyles: {
+      fillColor: [30, 41, 59],
+      textColor: [255, 255, 255],
+      fontSize: 8,
+      fontStyle: 'bold',
+    },
+    bodyStyles: {
+      fontSize: 7.5,
+      textColor: [30, 41, 59],
+      cellPadding: 2,
+    },
+    columnStyles: {
+      0: { cellWidth: 105 },
+      1: { halign: 'center', cellWidth: 25 },
+      2: { halign: 'center', cellWidth: 25 },
+      3: { halign: 'center', cellWidth: 27 },
+    },
+    margin: { left: margin, right: margin },
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 7;
+
+  // 4. Risk Stratification & Clinical Severity Breakdown
+  if (y > pageHeight - 60) {
+    doc.addPage();
+    y = 18;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(15, 23, 42);
+  doc.text('3. Risk Stratification & Severity Distribution', margin, y);
+  y += 3;
+
+  let highCount = 0;
+  let modCount = 0;
+  let lowCount = 0;
+  let unassessedCount = 0;
+  clients.forEach((c) => {
+    const r = (c.riskLevel || '').toLowerCase();
+    if (r.includes('high') || r.includes('severe')) highCount++;
+    else if (r.includes('moderate') || r.includes('medium')) modCount++;
+    else if (r.includes('low') || r.includes('standard') || r.includes('non')) lowCount++;
+    else unassessedCount++;
+  });
+
+  const totalC = clients.length || 1;
+  const riskRows = [
+    ['High / Severe Risk', String(highCount), `${Math.round((highCount / totalC) * 100)}%`, 'Critical severity; priority clinical intervention required'],
+    ['Moderate Risk', String(modCount), `${Math.round((modCount / totalC) * 100)}%`, 'Elevated gambling behaviors; structured follow-up monitoring'],
+    ['Low / Standard Risk', String(lowCount), `${Math.round((lowCount / totalC) * 100)}%`, 'Baseline vulnerability; education and preventive support'],
+    ['Not Assessed / Other', String(unassessedCount), `${Math.round((unassessedCount / totalC) * 100)}%`, 'Awaiting formal diagnostic scoring or intake completion'],
+  ];
+
+  autoTable(doc, {
+    startY: y,
+    head: [['Clinical Risk Tier', 'Clients', '% Caseload', 'Clinical Protocol Recommendation']],
+    body: riskRows,
+    theme: 'grid',
+    headStyles: {
+      fillColor: [71, 85, 105],
+      textColor: [255, 255, 255],
+      fontSize: 8,
+      fontStyle: 'bold',
+    },
+    bodyStyles: {
+      fontSize: 7.5,
+      textColor: [30, 41, 59],
+      cellPadding: 2,
+    },
+    columnStyles: {
+      0: { fontStyle: 'bold', cellWidth: 45 },
+      1: { halign: 'center', cellWidth: 22, fontStyle: 'bold' },
+      2: { halign: 'center', cellWidth: 25 },
+      3: { cellWidth: 90 },
+    },
+    margin: { left: margin, right: margin },
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 7;
+
+  // 5. Geographic Scope & Demographic Breakdown
+  if (y > pageHeight - 50) {
+    doc.addPage();
+    y = 18;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(15, 23, 42);
+  doc.text('4. Geographic Demographics & Cohort Profile', margin, y);
+  y += 3;
+
+  const stateCounts: Record<string, number> = {};
+  let maleCount = 0;
+  let femaleCount = 0;
+  let otherGenderCount = 0;
+
+  clients.forEach((c) => {
+    const s = c.state || 'Not specified';
+    stateCounts[s] = (stateCounts[s] || 0) + 1;
+    const g = (c.gender || '').toLowerCase();
+    if (g.startsWith('m')) maleCount++;
+    else if (g.startsWith('f')) femaleCount++;
+    else otherGenderCount++;
+  });
+
+  const sortedStates = Object.entries(stateCounts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([st, cnt]) => `${st} (${cnt})`)
+    .join(', ') || 'N/A';
+
+  const demoRows = [
+    ['Top Geographic Concentrations', sortedStates],
+    ['Gender Distribution', `Male: ${maleCount} (${Math.round((maleCount / totalC) * 100)}%) | Female: ${femaleCount} (${Math.round((femaleCount / totalC) * 100)}%) | Other/Unspecified: ${otherGenderCount}`],
+    ['New Enrolments (Last 7 Days)', `${metrics.newClients7d ?? 0} new clients registered`],
+    ['Total Completed Submissions', `${metrics.completedAssessments ?? 0} verified clinical assessment submissions`],
+  ];
+
+  autoTable(doc, {
+    startY: y,
+    head: [['Demographic Dimension', 'Cohort Breakdown']],
+    body: demoRows,
+    theme: 'striped',
+    headStyles: {
+      fillColor: [100, 116, 139],
+      textColor: [255, 255, 255],
+      fontSize: 8,
+      fontStyle: 'bold',
+    },
+    bodyStyles: {
+      fontSize: 7.5,
+      textColor: [30, 41, 59],
+      cellPadding: 2,
+    },
+    columnStyles: {
+      0: { fontStyle: 'bold', cellWidth: 55 },
+      1: { cellWidth: 127 },
+    },
+    margin: { left: margin, right: margin },
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 7;
+
+  // 6. Clinical Observations & Actionable Findings
+  if (y > pageHeight - 45) {
+    doc.addPage();
+    y = 18;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(15, 23, 42);
+  doc.text('5. Key Analytical Findings & Written Observations', margin, y);
+  y += 4;
+
+  const observations = calculateClinicalObservations(metrics, clients);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.5);
+  doc.setTextColor(51, 65, 85);
+
+  observations.forEach((obs) => {
+    doc.setFillColor(241, 245, 249);
+    doc.roundedRect(margin, y, contentWidth, 6.5, 1, 1, 'F');
+    doc.text(`•  ${obs}`, margin + 3, y + 4.5);
+    y += 8;
+  });
+
+  y += 2;
+
+  // 7. Supporting Filtered Client Table
+  if (y > pageHeight - 40) {
+    doc.addPage();
+    y = 18;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(15, 23, 42);
+  doc.text(`6. Filtered Client Caseload Registry (${clients.length} Records)`, margin, y);
+  y += 3;
+
+  const clientRows = clients.slice(0, 120).map((c) => [
+    c.id,
+    c.status || 'Active',
+    c.riskLevel || 'Not Assessed',
+    c.gender ? c.gender[0] : 'U',
+    String(c.age ?? 'N/A'),
+    c.state || 'N/A',
+    String(c.totalAssessmentsCompleted ?? 0),
+    c.assignedCounsellorName || 'Unassigned',
+    c.nextAssessmentDueDate ? new Date(c.nextAssessmentDueDate).toISOString().slice(0, 10) : 'N/A',
+  ]);
+
+  autoTable(doc, {
+    startY: y,
+    head: [['ID', 'Status', 'Risk', 'Gen', 'Age', 'State', 'Done', 'Counsellor', 'Next Due']],
+    body: clientRows,
+    theme: 'striped',
+    headStyles: {
+      fillColor: [185, 28, 28],
+      textColor: [255, 255, 255],
+      fontSize: 7,
+      fontStyle: 'bold',
+      halign: 'center',
+    },
+    bodyStyles: {
+      fontSize: 6.5,
+      textColor: [30, 41, 59],
+      cellPadding: 1.5,
+      halign: 'center',
+    },
+    columnStyles: {
+      0: { fontStyle: 'bold', halign: 'left', cellWidth: 20 },
+      1: { cellWidth: 20 },
+      2: { cellWidth: 18 },
+      3: { cellWidth: 10 },
+      4: { cellWidth: 10 },
+      5: { cellWidth: 24, halign: 'left' },
+      6: { cellWidth: 12 },
+      7: { cellWidth: 46, halign: 'left' },
+      8: { cellWidth: 22 },
+    },
+    margin: { left: margin, right: margin },
+  });
+
+  // Footer on all pages
+  const totalPages = (doc as any).internal.getNumberOfPages();
+  for (let i = 1; i <= totalPages; i++) {
+    doc.setPage(i);
+    doc.setFontSize(6.5);
+    doc.setTextColor(148, 163, 184);
+    doc.setFont('helvetica', 'normal');
+    doc.text(
+      `GamblePause Africa | Clinical Data Intelligence | Generated: ${dateStr} ${timeStr}`,
+      margin,
+      pageHeight - 8
+    );
+    doc.text(
+      `Page ${i} of ${totalPages}`,
+      pageWidth - margin - 15,
+      pageHeight - 8
+    );
+  }
+
+  const filename = `GamblePause_Analyst_Report_${now.toISOString().slice(0, 10)}.pdf`;
+  downloadPdfDocument(doc, filename);
+}
+
+/**
+ * Professional Executive Summary PDF Report
+ * A high-level, publication-quality briefing formatted for clinical directors, board, and donors.
+ */
+export async function exportExecutiveSummaryPDF(options: AnalystExportOptions): Promise<void> {
+  const { clients, metrics, filters, generatedBy } = options;
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 16;
+  const contentWidth = pageWidth - margin * 2;
+  const now = new Date();
+  const dateStr = now.toLocaleDateString('en-GB', { day: '2-digit', month: 'long', year: 'numeric' });
+  const timeStr = now.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
+
+  // 1. Top Decorative Brand Banner
+  doc.setFillColor(153, 27, 27); // Deep Crimson
+  doc.rect(margin, 14, contentWidth, 26, 'F');
+
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(15);
+  doc.setFont('helvetica', 'bold');
+  doc.text('GAMBLEPAUSE AFRICA — EXECUTIVE CLINICAL SUMMARY', margin + 8, 24);
+
+  doc.setFontSize(8.5);
+  doc.setFont('helvetica', 'normal');
+  doc.text('Comprehensive Overview of Recovery Pathway Progression, Caseload Health & Clinical Outcomes', margin + 8, 32);
+
+  let y = 46;
+
+  // Metadata Grid
+  doc.setFillColor(248, 250, 252);
+  doc.rect(margin, y, contentWidth, 18, 'F');
+  doc.setDrawColor(226, 232, 240);
+  doc.rect(margin, y, contentWidth, 18, 'S');
+
+  doc.setTextColor(71, 85, 105);
+  doc.setFontSize(7.5);
+  doc.setFont('helvetica', 'bold');
+  doc.text('BRIEFING PARAMETERS:', margin + 4, y + 5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.text(`Reporting Date: ${dateStr} (${timeStr})`, margin + 4, y + 10);
+  doc.text(`Authorized Analyst: ${generatedBy || 'Lead Clinical Analyst'}`, margin + 4, y + 14);
+
+  doc.text(`Reporting Timeframe: ${filters.dateRange || 'All Time Historical Caseload'}`, margin + contentWidth / 2, y + 10);
+  doc.text(`Filters: Status: ${filters.status || 'All'} | Risk: ${filters.riskLevel || 'All'} | State: ${filters.state || 'All'}`, margin + contentWidth / 2, y + 14);
+
+  y += 24;
+
+  // 2. Executive Synthesis & Core Findings
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(15, 23, 42);
+  doc.text('I. Strategic Caseload Synthesis & Executive Observations', margin, y);
+  y += 4;
+
+  const observations = calculateClinicalObservations(metrics, clients);
+  observations.forEach((obs) => {
+    doc.setFillColor(254, 242, 242);
+    doc.roundedRect(margin, y, contentWidth, 7, 1.5, 1.5, 'F');
+    doc.setFontSize(8);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(153, 27, 27);
+    doc.text(`✔  ${obs}`, margin + 4, y + 4.8);
+    y += 8.5;
+  });
+
+  y += 3;
+
+  // 3. Core KPI Highlights Matrix
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(15, 23, 42);
+  doc.text('II. Authoritative Clinical KPI Matrix', margin, y);
+  y += 3;
+
+  const completionRate = metrics.totalClients > 0
+    ? `${Math.round(((metrics.completedClients || 0) / metrics.totalClients) * 100)}%`
+    : '0%';
+
+  const kpiRows = [
+    ['Total Registered Genuine Clients', String(metrics.totalClients), 'Unique verified intake records in scope'],
+    ['Active In-Pathway Clients', String(metrics.activeClients || 0), 'Clients currently receiving structured clinical support'],
+    ['Completed Recovery Pathways', String(metrics.completedClients || 0), 'Clients having completed all required pathway stages'],
+    ['Pathway Completion Rate', completionRate, 'Cohort proportion successfully graduating pathway'],
+    ['Assessments Due For Completion', String(metrics.assessmentsDueToday || 0), 'Scheduled clinical check-ins due for client response'],
+    ['Overdue Clinical Assessments', String(metrics.overdueAssessments || 0), 'Clients requiring immediate clinician follow-up intervention'],
+    ['High / Severe Risk Caseload', String(metrics.highRiskCount ?? 0), 'Caseload subset classified at critical clinical gambling severity'],
+  ];
+
+  autoTable(doc, {
+    startY: y,
+    head: [['Clinical Dimension', 'Metric Value', 'Strategic Context & Operational Definition']],
+    body: kpiRows,
+    theme: 'grid',
+    headStyles: {
+      fillColor: [153, 27, 27],
+      textColor: [255, 255, 255],
+      fontSize: 8,
+      fontStyle: 'bold',
+    },
+    bodyStyles: {
+      fontSize: 7.5,
+      textColor: [30, 41, 59],
+      cellPadding: 2.2,
+    },
+    columnStyles: {
+      0: { fontStyle: 'bold', cellWidth: 55 },
+      1: { halign: 'center', cellWidth: 30, fontStyle: 'bold', textColor: [185, 28, 28] },
+      2: { cellWidth: 93 },
+    },
+    margin: { left: margin, right: margin },
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 8;
+
+  // 4. Clinical Pathway Progression Breakdown
+  if (y > pageHeight - 65) {
+    doc.addPage();
+    y = 20;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(15, 23, 42);
+  doc.text('III. Clinical Pathway Retention & Funnel Distribution', margin, y);
+  y += 3;
+
+  const stageCounts = [0, 0, 0, 0, 0, 0, 0];
+  clients.forEach((c) => {
+    const comp = c.totalAssessmentsCompleted || 0;
+    if (comp === 0) stageCounts[0]++;
+    else if (comp === 1) stageCounts[1]++;
+    else if (comp === 2) stageCounts[2]++;
+    else if (comp === 3) stageCounts[3]++;
+    else if (comp === 4) stageCounts[4]++;
+    else if (comp === 5) stageCounts[5]++;
+    else stageCounts[6]++;
+  });
+
+  const stageDescriptions = [
+    ['Stage 1 — Intake & Baseline Assessment', 'Initial intake, consent verification, and baseline data capture'],
+    ['Stage 2 — Diagnostic Screen & Severity', 'Problem gambling criteria evaluation & preliminary risk scoring'],
+    ['Stage 3 — GamblePause Problem Severity (GPDS)', 'Detailed GPDS index scoring and psychometric assessment'],
+    ['Stage 4 — Bi-Weekly Recovery Follow-up 1', 'Early progress check, trigger management, and accountability'],
+    ['Stage 5 — Mid-Term Recovery Assessment 2', 'Midway therapeutic review, behavioral substitution tracking'],
+    ['Stage 6 — Behavioral Maintenance 3', 'Relapse prevention reinforcement, financial recovery planning'],
+    ['Stage 7 — Pathway Completion & Final Review', 'Discharge assessment, sustained abstinence evaluation & graduation'],
+  ];
+
+  const pathwayTableRows = stageDescriptions.map(([title, desc], idx) => {
+    const count = stageCounts[idx];
+    const pct = metrics.totalClients > 0 ? `${Math.round((count / metrics.totalClients) * 100)}%` : '0%';
+    return [title, desc, String(count), pct];
+  });
+
+  autoTable(doc, {
+    startY: y,
+    head: [['Recovery Stage', 'Clinical Objective', 'Caseload', '% Cohort']],
+    body: pathwayTableRows,
+    theme: 'striped',
+    headStyles: {
+      fillColor: [30, 41, 59],
+      textColor: [255, 255, 255],
+      fontSize: 8,
+      fontStyle: 'bold',
+    },
+    bodyStyles: {
+      fontSize: 7,
+      textColor: [30, 41, 59],
+      cellPadding: 2,
+    },
+    columnStyles: {
+      0: { fontStyle: 'bold', cellWidth: 55 },
+      1: { cellWidth: 85 },
+      2: { halign: 'center', cellWidth: 18, fontStyle: 'bold' },
+      3: { halign: 'center', cellWidth: 20 },
+    },
+    margin: { left: margin, right: margin },
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 8;
+
+  // 5. Risk Stratification & Demographic Overview
+  if (y > pageHeight - 55) {
+    doc.addPage();
+    y = 20;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(15, 23, 42);
+  doc.text('IV. Risk Stratification & Epidemiological Demographics', margin, y);
+  y += 3;
+
+  let highC = 0;
+  let modC = 0;
+  let lowC = 0;
+  let unC = 0;
+  const statesMap: Record<string, number> = {};
+
+  clients.forEach((c) => {
+    const r = (c.riskLevel || '').toLowerCase();
+    if (r.includes('high') || r.includes('severe')) highC++;
+    else if (r.includes('moderate') || r.includes('medium')) modC++;
+    else if (r.includes('low') || r.includes('standard')) lowC++;
+    else unC++;
+
+    const st = c.state || 'Not specified';
+    statesMap[st] = (statesMap[st] || 0) + 1;
+  });
+
+  const totC = clients.length || 1;
+  const topGeo = Object.entries(statesMap)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([st, cnt]) => `${st} (${cnt})`)
+    .join(', ');
+
+  const riskDemoRows = [
+    ['High / Severe Risk Tier', `${highC} clients (${Math.round((highC / totC) * 100)}%)`, 'Priority clinical oversight protocol active'],
+    ['Moderate Risk Tier', `${modC} clients (${Math.round((modC / totC) * 100)}%)`, 'Bi-weekly structured assessment cadence'],
+    ['Low / Standard Risk Tier', `${lowC} clients (${Math.round((lowC / totC) * 100)}%)`, 'Preventive psychoeducation and monitoring'],
+    ['Top Geographic Clusters', topGeo || 'National', 'Highest caseload engagement by registered location'],
+  ];
+
+  autoTable(doc, {
+    startY: y,
+    head: [['Clinical Dimension', 'Metric Distribution', 'Strategic Significance']],
+    body: riskDemoRows,
+    theme: 'grid',
+    headStyles: {
+      fillColor: [71, 85, 105],
+      textColor: [255, 255, 255],
+      fontSize: 8,
+      fontStyle: 'bold',
+    },
+    bodyStyles: {
+      fontSize: 7,
+      textColor: [30, 41, 59],
+      cellPadding: 2,
+    },
+    columnStyles: {
+      0: { fontStyle: 'bold', cellWidth: 50 },
+      1: { cellWidth: 45, fontStyle: 'bold' },
+      2: { cellWidth: 83 },
+    },
+    margin: { left: margin, right: margin },
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 8;
+
+  // 6. Recommendations & Clinical Directives
+  if (y > pageHeight - 45) {
+    doc.addPage();
+    y = 20;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(15, 23, 42);
+  doc.text('V. Priority Operational & Clinical Directives', margin, y);
+  y += 4;
+
+  const directives = [
+    'Immediate Caseload Follow-up: Assign dedicated outreach to all clients currently marked as Overdue to minimize stage drop-out.',
+    'Intensive Supervision for High Risk: Ensure clinical case notes and check-in cadence are prioritized for clients in High and Severe risk categories.',
+    'Milestone Recognition: Encourage celebration of pathway graduation at Stage 7 to foster sustained long-term recovery community engagement.',
+    'Workload Rebalancing: Periodically audit counsellor caseload allocations to ensure active client cases do not exceed clinical capacity thresholds.',
+  ];
+
+  directives.forEach((dir, i) => {
+    doc.setFontSize(7.5);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(51, 65, 85);
+    doc.text(`${i + 1}.  ${dir}`, margin + 2, y);
+    y += 5.5;
+  });
+
+  y += 3;
+
+  // 7. Supporting Caseload Registry Table (Sample)
+  if (y > pageHeight - 45) {
+    doc.addPage();
+    y = 20;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(15, 23, 42);
+  doc.text(`VI. Representative Supporting Caseload Table (${Math.min(clients.length, 30)} Records)`, margin, y);
+  y += 3;
+
+  const sampleRows = clients.slice(0, 30).map((c) => [
+    c.id,
+    c.status || 'Active',
+    c.riskLevel || 'Standard',
+    c.state || 'N/A',
+    String(c.totalAssessmentsCompleted ?? 0),
+    c.assignedCounsellorName || 'Unassigned',
+    c.nextAssessmentDueDate ? new Date(c.nextAssessmentDueDate).toISOString().slice(0, 10) : 'N/A',
+  ]);
+
+  autoTable(doc, {
+    startY: y,
+    head: [['ID', 'Status', 'Risk Tier', 'State', 'Done', 'Assigned Clinician', 'Next Due']],
+    body: sampleRows,
+    theme: 'striped',
+    headStyles: {
+      fillColor: [153, 27, 27],
+      textColor: [255, 255, 255],
+      fontSize: 7,
+      fontStyle: 'bold',
+      halign: 'center',
+    },
+    bodyStyles: {
+      fontSize: 6.5,
+      textColor: [30, 41, 59],
+      cellPadding: 1.5,
+      halign: 'center',
+    },
+    columnStyles: {
+      0: { fontStyle: 'bold', halign: 'left', cellWidth: 22 },
+      1: { cellWidth: 22 },
+      2: { cellWidth: 22 },
+      3: { cellWidth: 26, halign: 'left' },
+      4: { cellWidth: 15 },
+      5: { cellWidth: 46, halign: 'left' },
+      6: { cellWidth: 25 },
+    },
+    margin: { left: margin, right: margin },
+  });
+
+  // Footer on all pages
+  const totalPages = (doc as any).internal.getNumberOfPages();
+  for (let i = 1; i <= totalPages; i++) {
+    doc.setPage(i);
+    doc.setFontSize(6.5);
+    doc.setTextColor(148, 163, 184);
+    doc.setFont('helvetica', 'normal');
+    doc.text(
+      `GamblePause Africa | Executive Clinical Briefing | Confidential Document | Generated: ${dateStr}`,
+      margin,
+      pageHeight - 8
+    );
+    doc.text(
+      `Page ${i} of ${totalPages}`,
+      pageWidth - margin - 15,
+      pageHeight - 8
+    );
+  }
+
+  const filename = `GamblePause_Executive_Summary_${now.toISOString().slice(0, 10)}.pdf`;
+  downloadPdfDocument(doc, filename);
+}
+

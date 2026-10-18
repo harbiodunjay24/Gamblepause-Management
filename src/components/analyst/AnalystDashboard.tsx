@@ -44,6 +44,8 @@ import { NIGERIAN_STATES } from '../../data/demoData';
 import {
   exportAnalystReportExcel,
   exportAnalystReportCSV,
+  exportAnalystReportPDF,
+  exportExecutiveSummaryPDF,
 } from '../../services/exportService';
 
 interface AnalystDashboardProps {
@@ -78,6 +80,9 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
   const pageSize = 15;
   const [inspectClient, setInspectClient] = useState<Client | null>(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [showExecutiveSummaryModal, setShowExecutiveSummaryModal] = useState(false);
+  const [isGeneratingPDF, setIsGeneratingPDF] = useState(false);
 
   // Subscribe to real-time changes in Firestore via DataService
   useEffect(() => {
@@ -465,6 +470,8 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
       setTimeout(() => setExportNotice(null), 4000);
     } catch (err: any) {
       console.error('Failed to export Excel report:', err);
+      setExportError('Failed to generate Excel report: ' + (err?.message || err));
+      setTimeout(() => setExportError(null), 5000);
     }
   };
 
@@ -489,11 +496,79 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
       setTimeout(() => setExportNotice(null), 4000);
     } catch (err: any) {
       console.error('Failed to export CSV report:', err);
+      setExportError('Failed to generate CSV report: ' + (err?.message || err));
+      setTimeout(() => setExportError(null), 5000);
+    }
+  };
+
+  const handleDownloadPDF = async () => {
+    setIsGeneratingPDF(true);
+    setExportError(null);
+    try {
+      await exportAnalystReportPDF({
+        clients: filteredClients,
+        metrics,
+        filters: {
+          dateRange: dateRange === 'custom' ? `${customStartDate} to ${customEndDate}` : dateRange,
+          status: selectedStatus,
+          country: selectedCountry,
+          state: selectedState,
+          riskLevel: selectedRiskLevel,
+          gender: selectedGender,
+          counsellor: selectedCounsellor !== 'all' ? counsellors.find((c) => c.id === selectedCounsellor)?.name : 'All',
+          stage: selectedStage,
+        },
+        generatedBy: currentUser.name || currentUser.email || 'Lead Clinical Analyst',
+      });
+      setExportNotice('Analyst PDF report generated successfully and downloaded to your device.');
+      setTimeout(() => setExportNotice(null), 5000);
+    } catch (err: any) {
+      console.error('Failed to export Analyst PDF report:', err);
+      setExportError('Failed to generate PDF document: ' + (err?.message || 'Download error'));
+      setTimeout(() => setExportError(null), 6000);
+    } finally {
+      setIsGeneratingPDF(false);
+    }
+  };
+
+  const handleDownloadExecutiveSummaryPDF = async () => {
+    setIsGeneratingPDF(true);
+    setExportError(null);
+    try {
+      await exportExecutiveSummaryPDF({
+        clients: filteredClients,
+        metrics,
+        filters: {
+          dateRange: dateRange === 'custom' ? `${customStartDate} to ${customEndDate}` : dateRange,
+          status: selectedStatus,
+          country: selectedCountry,
+          state: selectedState,
+          riskLevel: selectedRiskLevel,
+          gender: selectedGender,
+          counsellor: selectedCounsellor !== 'all' ? counsellors.find((c) => c.id === selectedCounsellor)?.name : 'All',
+          stage: selectedStage,
+        },
+        generatedBy: currentUser.name || currentUser.email || 'Lead Clinical Analyst',
+      });
+      setExportNotice('Executive Summary PDF report generated successfully and downloaded to your device.');
+      setTimeout(() => setExportNotice(null), 5000);
+    } catch (err: any) {
+      console.error('Failed to export Executive Summary PDF:', err);
+      setExportError('Failed to generate Executive Summary PDF: ' + (err?.message || 'Download error'));
+      setTimeout(() => setExportError(null), 6000);
+    } finally {
+      setIsGeneratingPDF(false);
     }
   };
 
   const handlePrint = () => {
-    window.print();
+    try {
+      window.print();
+    } catch (err) {
+      console.warn('Print preview blocked or unavailable in iframe environment:', err);
+      setExportError('Browser print dialog could not be opened directly. Please use "Download PDF" instead.');
+      setTimeout(() => setExportError(null), 5000);
+    }
   };
 
   if (!isLoaded) {
@@ -508,6 +583,8 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
     );
   }
 
+  const syncStatus = dataService.getSyncStatus();
+
   return (
     <div className="space-y-6 print:space-y-4">
       {/* 1. Header & Live Firestore Status */}
@@ -517,9 +594,19 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
             <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-purple-100 text-purple-800 border border-purple-200">
               Analyst / Viewer Workspace
             </span>
-            <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-              <span>Firestore Live Synced</span>
+            <div className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+              syncStatus === 'error'
+                ? 'bg-red-50 text-red-700 border-red-200'
+                : syncStatus === 'stale'
+                ? 'bg-amber-50 text-amber-700 border-amber-200'
+                : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+            }`}>
+              <span className={`w-1.5 h-1.5 rounded-full ${
+                syncStatus === 'error' ? 'bg-red-500' : syncStatus === 'stale' ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'
+              }`}></span>
+              <span>
+                {syncStatus === 'error' ? 'Firestore Connection Issue' : syncStatus === 'stale' ? 'Offline Cached Mode' : 'Firestore Live Synced'}
+              </span>
             </div>
             <span className="text-[10px] text-gray-400">
               Updated {lastSyncTime.toLocaleTimeString()}
@@ -536,6 +623,45 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
 
         {/* Action Controls */}
         <div className="flex flex-wrap items-center gap-2 print:hidden">
+          {/* Executive Summary Modal trigger */}
+          <button
+            type="button"
+            onClick={() => setShowExecutiveSummaryModal(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 transition-all cursor-pointer shadow-sm active:scale-[0.98]"
+            title="Open comprehensive executive summary briefing"
+          >
+            <FileText className="w-3.5 h-3.5 text-white" />
+            <span>Executive Summary</span>
+          </button>
+
+          {/* Genuine PDF Download */}
+          <button
+            type="button"
+            onClick={handleDownloadPDF}
+            disabled={isGeneratingPDF}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 transition-all cursor-pointer shadow-sm active:scale-[0.98]"
+            title="Download authoritative analyst clinical report as PDF"
+          >
+            {isGeneratingPDF ? (
+              <RefreshCw className="w-3.5 h-3.5 text-white animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5 text-white" />
+            )}
+            <span>{isGeneratingPDF ? 'Generating PDF...' : 'Download PDF'}</span>
+          </button>
+
+          {/* Multi-Tab Excel */}
+          <button
+            type="button"
+            onClick={handleExportExcel}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 transition-all cursor-pointer shadow-xs active:scale-[0.98]"
+            title="Download multi-tab formatted Excel workbook"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+            <span>Excel</span>
+          </button>
+
+          {/* CSV Export */}
           <button
             type="button"
             onClick={handleExportCSV}
@@ -543,27 +669,18 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
             title="Export filtered dataset to CSV for SPSS, R, Python, or Excel"
           >
             <Download className="w-3.5 h-3.5 text-gray-600" />
-            <span>Export CSV</span>
+            <span>CSV</span>
           </button>
 
-          <button
-            type="button"
-            onClick={handleExportExcel}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 transition-all cursor-pointer shadow-sm active:scale-[0.98]"
-            title="Download multi-tab formatted Excel workbook"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-white" />
-            <span>Download Excel</span>
-          </button>
-
+          {/* Dedicated Print Report */}
           <button
             type="button"
             onClick={handlePrint}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-gray-700 bg-white hover:bg-gray-50 border border-gray-200 transition-all cursor-pointer shadow-xs active:scale-[0.98]"
-            title="Print or save executive summary as PDF"
+            title="Open browser print preview dialog"
           >
             <Printer className="w-3.5 h-3.5 text-gray-600" />
-            <span>Print PDF</span>
+            <span>Print Report</span>
           </button>
         </div>
       </div>
@@ -579,6 +696,23 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
             type="button"
             onClick={() => setExportNotice(null)}
             className="text-emerald-600 hover:text-emerald-900 font-bold ml-2 cursor-pointer"
+          >
+            &times;
+          </button>
+        </div>
+      )}
+
+      {/* Export error notification alert */}
+      {exportError && (
+        <div className="bg-red-50 border border-red-200 text-red-800 text-xs px-4 py-3 rounded-xl flex items-center justify-between shadow-xs">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+            <span className="font-semibold">{exportError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setExportError(null)}
+            className="text-red-600 hover:text-red-900 font-bold ml-2 cursor-pointer"
           >
             &times;
           </button>
@@ -1396,6 +1530,357 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
               >
                 Close Profile
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Professional Executive Summary Modal */}
+      {showExecutiveSummaryModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 overflow-y-auto print:p-0 print:static print:bg-white">
+          <div className="bg-white rounded-2xl border border-gray-200 shadow-2xl max-w-5xl w-full max-h-[92vh] flex flex-col overflow-hidden my-4 print:max-h-none print:shadow-none print:border-none print:my-0">
+            {/* Modal Header */}
+            <div className="p-5 sm:p-6 border-b border-gray-200 bg-gray-50/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0 print:bg-white print:border-b-2">
+              <div>
+                <div className="flex flex-wrap items-center gap-2 mb-1.5">
+                  <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-red-100 text-red-800 border border-red-200">
+                    Executive Clinical Briefing
+                  </span>
+                  <div className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                    syncStatus === 'error'
+                      ? 'bg-red-50 text-red-700 border-red-200'
+                      : syncStatus === 'stale'
+                      ? 'bg-amber-50 text-amber-700 border-amber-200'
+                      : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  }`}>
+                    <span className={`w-1.5 h-1.5 rounded-full ${
+                      syncStatus === 'error' ? 'bg-red-500' : syncStatus === 'stale' ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'
+                    }`}></span>
+                    <span>
+                      {syncStatus === 'error' ? 'Firestore Disconnected' : syncStatus === 'stale' ? 'Stale / Offline' : 'Authoritative Live Data'}
+                    </span>
+                  </div>
+                  <span className="text-[10px] text-gray-500">
+                    Generated: {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })} at {new Date().toLocaleTimeString()}
+                  </span>
+                </div>
+                <h2 className="text-xl font-black text-gray-950 tracking-tight flex items-center gap-2">
+                  <FileText className="w-5 h-5 text-red-600 shrink-0" />
+                  <span>Executive Clinical Summary & Outcome Analysis</span>
+                </h2>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  High-level strategic overview of clinical pathway progression, workload, and epidemiological risk.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0 print:hidden">
+                <button
+                  type="button"
+                  onClick={handleDownloadExecutiveSummaryPDF}
+                  disabled={isGeneratingPDF}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 transition-all cursor-pointer shadow-xs active:scale-[0.98]"
+                  title="Download publication-quality Executive Summary PDF"
+                >
+                  {isGeneratingPDF ? (
+                    <RefreshCw className="w-3.5 h-3.5 text-white animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5 text-white" />
+                  )}
+                  <span>Download PDF</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handlePrint}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-gray-700 bg-white hover:bg-gray-100 border border-gray-200 transition-all cursor-pointer shadow-xs active:scale-[0.98]"
+                  title="Print Executive Summary"
+                >
+                  <Printer className="w-3.5 h-3.5 text-gray-600" />
+                  <span>Print</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowExecutiveSummaryModal(false)}
+                  className="p-1.5 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer"
+                  title="Close modal"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Modal Body - Scrollable */}
+            <div className="p-5 sm:p-6 overflow-y-auto space-y-6 print:overflow-visible print:p-0">
+              {/* Applied Filters Context Bar */}
+              <div className="bg-gray-50 border border-gray-200/80 rounded-xl p-3 flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-bold text-gray-700 flex items-center gap-1.5">
+                  <Filter className="w-3.5 h-3.5 text-red-600" />
+                  Applied Parameters:
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-white border border-gray-200 text-gray-600 font-medium">
+                  Window: <strong>{dateRange}</strong>
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-white border border-gray-200 text-gray-600 font-medium">
+                  Status: <strong>{selectedStatus}</strong>
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-white border border-gray-200 text-gray-600 font-medium">
+                  Risk: <strong>{selectedRiskLevel}</strong>
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-white border border-gray-200 text-gray-600 font-medium">
+                  Country/State: <strong>{selectedCountry} / {selectedState}</strong>
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-white border border-gray-200 text-gray-600 font-medium">
+                  Gender: <strong>{selectedGender}</strong>
+                </span>
+                {selectedCounsellor !== 'all' && (
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-gray-200 text-gray-600 font-medium">
+                    Counsellor: <strong>{counsellors.find((c) => c.id === selectedCounsellor)?.name}</strong>
+                  </span>
+                )}
+              </div>
+
+              {/* Core KPI Matrix Grid */}
+              <div>
+                <h3 className="text-xs font-black uppercase tracking-wider text-gray-500 mb-3 flex items-center gap-1.5">
+                  <Activity className="w-4 h-4 text-red-600" />
+                  <span>I. Core Clinical Key Performance Indicators</span>
+                </h3>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                  <div className="bg-white p-3.5 rounded-xl border border-gray-200 shadow-xs">
+                    <span className="text-[10px] font-bold text-gray-400 block uppercase">Genuine Registered</span>
+                    <span className="text-2xl font-black text-gray-950 block mt-0.5">{metrics.totalClients}</span>
+                    <span className="text-[10px] text-gray-500">De-duplicated intake</span>
+                  </div>
+
+                  <div className="bg-white p-3.5 rounded-xl border border-blue-200 bg-blue-50/20 shadow-xs">
+                    <span className="text-[10px] font-bold text-blue-600 block uppercase">Active In-Pathway</span>
+                    <span className="text-2xl font-black text-blue-700 block mt-0.5">{metrics.activeClients}</span>
+                    <span className="text-[10px] text-blue-600/80">Receiving care</span>
+                  </div>
+
+                  <div className="bg-white p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/20 shadow-xs">
+                    <span className="text-[10px] font-bold text-emerald-600 block uppercase">Completed Pathways</span>
+                    <span className="text-2xl font-black text-emerald-700 block mt-0.5">{metrics.completedClients}</span>
+                    <span className="text-[10px] text-emerald-600/80">
+                      {metrics.totalClients > 0 ? Math.round((metrics.completedClients / metrics.totalClients) * 100) : 0}% completion
+                    </span>
+                  </div>
+
+                  <div className="bg-white p-3.5 rounded-xl border border-amber-200 bg-amber-50/20 shadow-xs">
+                    <span className="text-[10px] font-bold text-amber-600 block uppercase">Assessments Due</span>
+                    <span className="text-2xl font-black text-amber-700 block mt-0.5">{metrics.assessmentsDueToday}</span>
+                    <span className="text-[10px] text-amber-600/80">Scheduled interval</span>
+                  </div>
+
+                  <div className={`p-3.5 rounded-xl border shadow-xs ${
+                    metrics.overdueAssessments > 0
+                      ? 'border-red-200 bg-red-50/40 text-red-700'
+                      : 'border-gray-200 bg-white text-gray-700'
+                  }`}>
+                    <span className="text-[10px] font-bold text-red-600 block uppercase">Overdue Assessments</span>
+                    <span className="text-2xl font-black text-red-700 block mt-0.5">{metrics.overdueAssessments}</span>
+                    <span className="text-[10px] text-red-600/80">Urgent follow-up</span>
+                  </div>
+
+                  <div className="bg-white p-3.5 rounded-xl border border-purple-200 bg-purple-50/20 shadow-xs">
+                    <span className="text-[10px] font-bold text-purple-600 block uppercase">High/Severe Risk</span>
+                    <span className="text-2xl font-black text-purple-700 block mt-0.5">{metrics.highRiskCount ?? 0}</span>
+                    <span className="text-[10px] text-purple-600/80">Intensive protocol</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Dynamic Clinical Observations */}
+              <div>
+                <h3 className="text-xs font-black uppercase tracking-wider text-gray-500 mb-2.5 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-red-600" />
+                  <span>II. Strategic Clinical Synthesis & Written Observations</span>
+                </h3>
+                <div className="bg-red-50/50 border border-red-200/80 rounded-xl p-4 space-y-2">
+                  <div className="flex items-start gap-2.5 text-xs text-gray-800">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Pathway Throughput:</strong> {metrics.completedClients} client(s) out of {metrics.totalClients} ({
+                        metrics.totalClients > 0 ? Math.round((metrics.completedClients / metrics.totalClients) * 100) : 0
+                      }%) have successfully graduated from the comprehensive 7-stage recovery protocol.
+                    </span>
+                  </div>
+                  <div className="flex items-start gap-2.5 text-xs text-gray-800">
+                    <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Workload & Adherence:</strong> {metrics.activeClients} clients are actively enrolled. {metrics.overdueAssessments} client(s) ({
+                        metrics.totalClients > 0 ? Math.round((metrics.overdueAssessments / metrics.totalClients) * 100) : 0
+                      }%) are currently overdue for follow-up submissions, representing the primary operational outreach priority.
+                    </span>
+                  </div>
+                  <div className="flex items-start gap-2.5 text-xs text-gray-800">
+                    <AlertTriangle className="w-4 h-4 text-purple-600 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Clinical Risk Stratification:</strong> {metrics.highRiskCount ?? 0} clients ({
+                        metrics.totalClients > 0 ? Math.round(((metrics.highRiskCount ?? 0) / metrics.totalClients) * 100) : 0
+                      }%) fall into high or severe gambling disorder tiers based on GPDS and Diagnostic Screen assessments.
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Pathway Progression Funnel */}
+              <div>
+                <h3 className="text-xs font-black uppercase tracking-wider text-gray-500 mb-3 flex items-center gap-1.5">
+                  <Layers className="w-4 h-4 text-red-600" />
+                  <span>III. Clinical Pathway Retention & Funnel Distribution</span>
+                </h3>
+                <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-3">
+                  {[
+                    { stage: 'Stage 1 — Intake & Baseline Assessment', count: filteredClients.filter(c => (c.totalAssessmentsCompleted || 0) === 0).length },
+                    { stage: 'Stage 2 — Diagnostic Screen & Problem Severity', count: filteredClients.filter(c => (c.totalAssessmentsCompleted || 0) === 1).length },
+                    { stage: 'Stage 3 — GamblePause Severity Index (GPDS)', count: filteredClients.filter(c => (c.totalAssessmentsCompleted || 0) === 2).length },
+                    { stage: 'Stage 4 — Bi-Weekly Follow-up Assessment 2', count: filteredClients.filter(c => (c.totalAssessmentsCompleted || 0) === 3).length },
+                    { stage: 'Stage 5 — Mid-Term Clinical Review Assessment 3', count: filteredClients.filter(c => (c.totalAssessmentsCompleted || 0) === 4).length },
+                    { stage: 'Stage 6 — Behavioral Maintenance Assessment 4', count: filteredClients.filter(c => (c.totalAssessmentsCompleted || 0) === 5).length },
+                    { stage: 'Stage 7 — Pathway Completion & Final Discharge', count: filteredClients.filter(c => (c.totalAssessmentsCompleted || 0) >= 6).length },
+                  ].map((item, idx) => {
+                    const pct = metrics.totalClients > 0 ? Math.round((item.count / metrics.totalClients) * 100) : 0;
+                    return (
+                      <div key={idx} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs font-bold text-gray-800">
+                          <span>{item.stage}</span>
+                          <span className="text-gray-500 font-medium">
+                            {item.count} client{item.count === 1 ? '' : 's'} ({pct}%)
+                          </span>
+                        </div>
+                        <div className="w-full bg-gray-100 rounded-full h-2 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-500 ${
+                              idx === 6 ? 'bg-emerald-500' : idx > 3 ? 'bg-blue-500' : 'bg-red-500'
+                            }`}
+                            style={{ width: `${Math.max(pct, item.count > 0 ? 3 : 0)}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Supporting Filtered Caseload Table */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <h3 className="text-xs font-black uppercase tracking-wider text-gray-500 flex items-center gap-1.5">
+                    <Users className="w-4 h-4 text-red-600" />
+                    <span>IV. Supporting Caseload Sample ({filteredClients.length} Records)</span>
+                  </h3>
+                  <span className="text-[11px] text-gray-400">
+                    De-identified research dataset
+                  </span>
+                </div>
+                <div className="border border-gray-200 rounded-xl overflow-hidden bg-white">
+                  <div className="max-h-60 overflow-y-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-gray-50 border-b border-gray-200 text-[10px] font-black uppercase text-gray-500 sticky top-0">
+                        <tr>
+                          <th className="p-2.5">Client ID</th>
+                          <th className="p-2.5">Status</th>
+                          <th className="p-2.5">Risk</th>
+                          <th className="p-2.5">Demographics</th>
+                          <th className="p-2.5">Location</th>
+                          <th className="p-2.5 text-center">Completed</th>
+                          <th className="p-2.5">Assigned Clinician</th>
+                          <th className="p-2.5">Next Due</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {filteredClients.slice(0, 50).map((c) => (
+                          <tr key={c.id} className="hover:bg-gray-50/60">
+                            <td className="p-2.5 font-bold text-gray-900">{c.id}</td>
+                            <td className="p-2.5">
+                              <span className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                c.status === 'Active'
+                                  ? 'bg-blue-50 text-blue-700'
+                                  : c.status === 'Completed'
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : c.status === 'Overdue'
+                                  ? 'bg-red-50 text-red-700'
+                                  : 'bg-gray-100 text-gray-700'
+                              }`}>
+                                {c.status}
+                              </span>
+                            </td>
+                            <td className="p-2.5">
+                              <span className={`font-semibold ${
+                                (c.riskLevel || '').toLowerCase().includes('high')
+                                  ? 'text-red-600'
+                                  : (c.riskLevel || '').toLowerCase().includes('moderate')
+                                  ? 'text-amber-600'
+                                  : 'text-gray-600'
+                              }`}>
+                                {c.riskLevel || 'Standard'}
+                              </span>
+                            </td>
+                            <td className="p-2.5 text-gray-600">{c.gender || 'U'}, {c.age || 'N/A'}</td>
+                            <td className="p-2.5 text-gray-600">{c.state || 'N/A'}</td>
+                            <td className="p-2.5 text-center font-bold text-gray-900">{c.totalAssessmentsCompleted || 0}/6</td>
+                            <td className="p-2.5 text-gray-700 font-medium">{c.assignedCounsellorName || 'Unassigned'}</td>
+                            <td className="p-2.5 text-gray-500">
+                              {c.nextAssessmentDueDate ? new Date(c.nextAssessmentDueDate).toLocaleDateString() : 'N/A'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Modal Footer & Actions */}
+            <div className="p-4 sm:p-5 border-t border-gray-200 bg-gray-50 flex flex-wrap items-center justify-between gap-3 shrink-0 print:hidden">
+              <span className="text-xs text-gray-500 font-medium">
+                GamblePause Africa Research & Clinical Intelligence Division
+              </span>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadExecutiveSummaryPDF}
+                  disabled={isGeneratingPDF}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 transition-all cursor-pointer shadow-xs active:scale-[0.98]"
+                >
+                  {isGeneratingPDF ? (
+                    <RefreshCw className="w-3.5 h-3.5 text-white animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5 text-white" />
+                  )}
+                  <span>Download Executive PDF</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleExportExcel}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 transition-all cursor-pointer shadow-xs active:scale-[0.98]"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>Export Excel</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleExportCSV}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-gray-700 bg-white hover:bg-gray-100 border border-gray-200 transition-all cursor-pointer shadow-xs active:scale-[0.98]"
+                >
+                  <Download className="w-3.5 h-3.5 text-gray-600" />
+                  <span>Export CSV</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowExecutiveSummaryModal(false)}
+                  className="px-4 py-2 bg-gray-900 hover:bg-black text-white text-xs font-bold rounded-xl cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
             </div>
           </div>
         </div>

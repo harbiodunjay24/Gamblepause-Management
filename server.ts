@@ -9,6 +9,7 @@ import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import sendCounsellorEmailHandler from './api/notifications/send-counsellor-email';
 import deleteAuthUserHandler from './api/admin/delete-auth-user';
 import removeDuplicateStaffHandler from './api/admin/remove-duplicate-staff';
+import createSuperAdminHandler from './api/admin/create-superadmin';
 
 const app = express();
 const PORT = 3000;
@@ -225,28 +226,38 @@ function createInitialDatabase(): DatabaseSchema {
       status: 'Active',
       dateAdded: '2026-01-01T00:00:00.000Z',
     },
-
     {
-      id: 'counsellor-micheal',
-      name: 'Micheal Akinniku',
-      email: 'micheal.akinniku@gamblepause.org',
-      phone: '+234 802 333 4455',
+      id: 'counsellor-1791797996969',
+      name: 'Ifegbolapo Bakare',
+      email: 'ifegbolapo@gamblepause.com',
+      phone: '+234 812 000 1122',
       role: 'Counsellor',
       assignedClientsCount: 1,
       active: true,
       status: 'Active',
-      dateAdded: '2026-01-20T10:00:00.000Z',
+      dateAdded: '2026-01-15T00:00:00.000Z',
     },
     {
-      id: 'counsellor-celia',
-      name: 'Celia Badmus',
-      email: 'celia.badmus@gamblepause.org',
-      phone: '+234 803 555 6677',
+      id: 'counsellor-1791977207765',
+      name: 'Dr Deborah DEMURIN',
+      email: 'demurindeborah1@gmail.com',
+      phone: '+234 803 111 3344',
       role: 'Counsellor',
       assignedClientsCount: 1,
       active: true,
       status: 'Active',
-      dateAdded: '2026-02-01T11:00:00.000Z',
+      dateAdded: '2026-01-16T00:00:00.000Z',
+    },
+    {
+      id: 'staff-1792136736084',
+      name: 'Abudu Maryam Ariyike',
+      email: 'mariamayomide1440@gmail.com',
+      phone: '+234 802 444 5566',
+      role: 'Counsellor',
+      assignedClientsCount: 1,
+      active: true,
+      status: 'Active',
+      dateAdded: '2026-01-18T00:00:00.000Z',
     },
   ];
 
@@ -286,40 +297,6 @@ function createInitialDatabase(): DatabaseSchema {
       active: true,
     },
 
-    // Micheal Akinniku
-    'micheal.akinniku': {
-      usernameOrEmail: 'Micheal.Akinniku',
-      hash: defaultHash,
-      userId: 'counsellor-micheal',
-      role: 'Counsellor',
-      name: 'Micheal Akinniku',
-      active: true,
-    },
-    'micheal.akinniku@gamblepause.org': {
-      usernameOrEmail: 'Micheal.Akinniku',
-      hash: defaultHash,
-      userId: 'counsellor-micheal',
-      role: 'Counsellor',
-      name: 'Micheal Akinniku',
-      active: true,
-    },
-    // Celia Badmus
-    'celia.badmus': {
-      usernameOrEmail: 'Celia.Badmus',
-      hash: defaultHash,
-      userId: 'counsellor-celia',
-      role: 'Counsellor',
-      name: 'Celia Badmus',
-      active: true,
-    },
-    'celia.badmus@gamblepause.org': {
-      usernameOrEmail: 'Celia.Badmus',
-      hash: defaultHash,
-      userId: 'counsellor-celia',
-      role: 'Counsellor',
-      name: 'Celia Badmus',
-      active: true,
-    },
   };
 
   const initialClients: Client[] = [
@@ -375,8 +352,8 @@ function createInitialDatabase(): DatabaseSchema {
       nextAssessmentId: 'form-assessment-2',
       nextAssessmentName: 'GPA Follow-up Assessment 2: 2-Week Check-in',
       nextAssessmentDueDate: new Date(Date.now() + 86400000 * 5).toISOString(),
-      assignedCounsellorId: 'counsellor-micheal',
-      assignedCounsellorName: 'Micheal Akinniku',
+      assignedCounsellorId: 'counsellor-1791977207765',
+      assignedCounsellorName: 'Dr Deborah DEMURIN',
       lastActivityDate: '2026-02-15T09:00:00.000Z',
       totalAssessmentsCompleted: 1,
       totalAssessmentsOverdue: 0,
@@ -405,8 +382,8 @@ function createInitialDatabase(): DatabaseSchema {
       nextAssessmentId: 'form-recovery-1',
       nextAssessmentName: 'GPA Recovery Assessment 1: Intake & Baseline',
       nextAssessmentDueDate: new Date(Date.now() + 86400000 * 3).toISOString(),
-      assignedCounsellorId: 'counsellor-celia',
-      assignedCounsellorName: 'Celia Badmus',
+      assignedCounsellorId: 'counsellor-1791797996969',
+      assignedCounsellorName: 'Ifegbolapo Bakare',
       lastActivityDate: '2026-02-18T11:15:00.000Z',
       totalAssessmentsCompleted: 0,
       totalAssessmentsOverdue: 0,
@@ -1170,6 +1147,31 @@ app.all('/api/admin/remove-duplicate-staff', async (req, res) => {
     broadcastEvent('STAFF_DELETED', { staffId: duplicateStaffId, canonicalStaffId });
   }
   return removeDuplicateStaffHandler(req, res);
+});
+
+// Admin Dedicated Super Admin Creation
+app.all('/api/admin/create-superadmin', async (req, res) => {
+  const originalJson = res.json.bind(res);
+  res.json = function (body: any) {
+    if (body && body.success && body.staffId && body.email) {
+      const exists = db.staff.some((s) => s.email.toLowerCase() === body.email.toLowerCase());
+      if (!exists) {
+        db.staff.push({
+          id: body.staffId,
+          name: body.name || 'Super Admin',
+          email: body.email,
+          role: 'Super Admin',
+          assignedClientsCount: 0,
+          active: true,
+          dateAdded: new Date().toISOString(),
+        });
+        saveDatabase();
+        broadcastEvent('STAFF_CREATED', { staffId: body.staffId, role: 'Super Admin' });
+      }
+    }
+    return originalJson(body);
+  };
+  return createSuperAdminHandler(req, res);
 });
 
 // ---------------------------------------------------------

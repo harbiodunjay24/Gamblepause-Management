@@ -13,11 +13,13 @@ import {
   KeyRound,
   Eye,
   ShieldCheck,
+  ShieldAlert,
   FileText,
   X,
   ExternalLink,
   Info,
   HelpCircle,
+  RefreshCw,
 } from 'lucide-react';
 import { dataService } from '../../services/dataService';
 import { authService } from '../../services/authService';
@@ -76,6 +78,82 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
   const [pwdError, setPwdError] = useState<string | null>(null);
   const [pwdSuccess, setPwdSuccess] = useState<string | null>(null);
   const [isChangingPwd, setIsChangingPwd] = useState(false);
+
+  // Dedicated Super Admin Creation Modal State (Requirement 4)
+  const [showCreateSuperAdminModal, setShowCreateSuperAdminModal] = useState(false);
+  const [newSuperAdminName, setNewSuperAdminName] = useState('');
+  const [newSuperAdminEmail, setNewSuperAdminEmail] = useState('');
+  const [newSuperAdminPhone, setNewSuperAdminPhone] = useState('');
+  const [newSuperAdminPassword, setNewSuperAdminPassword] = useState('');
+  const [newSuperAdminConfirmPassword, setNewSuperAdminConfirmPassword] = useState('');
+  const [createSuperAdminError, setCreateSuperAdminError] = useState<string | null>(null);
+  const [isCreatingSuperAdmin, setIsCreatingSuperAdmin] = useState(false);
+
+  const handleCreateSuperAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreateSuperAdminError(null);
+
+    const name = newSuperAdminName.trim();
+    const email = newSuperAdminEmail.toLowerCase().trim();
+    const password = newSuperAdminPassword.trim();
+    const phone = newSuperAdminPhone.trim();
+
+    if (!name) {
+      setCreateSuperAdminError('Full Name is required.');
+      return;
+    }
+    if (!email || !email.includes('@')) {
+      setCreateSuperAdminError('A valid email address is required.');
+      return;
+    }
+    if (password.length < 6) {
+      setCreateSuperAdminError('Master password must be at least 6 characters long.');
+      return;
+    }
+    if (password !== newSuperAdminConfirmPassword.trim()) {
+      setCreateSuperAdminError('Passwords do not match. Please re-enter identical passwords.');
+      return;
+    }
+
+    // Check duplicate in current staff roster
+    const emailExists = staff.some((s) => s.email.toLowerCase().trim() === email);
+    if (emailExists) {
+      setCreateSuperAdminError(`An account with email "${email}" already exists. Duplicate Super Admin accounts cannot be created.`);
+      return;
+    }
+
+    setIsCreatingSuperAdmin(true);
+    try {
+      const res = await authService.createSuperAdminAccount({
+        name,
+        email,
+        phone,
+        password,
+      });
+
+      if (!res.success) {
+        setCreateSuperAdminError(res.error || 'Failed to create Super Admin account.');
+        setIsCreatingSuperAdmin(false);
+        return;
+      }
+
+      setActionFeedback({
+        type: 'success',
+        message: res.message || `Super Admin account for ${name} (${email}) created successfully with verified Firebase Auth and Firestore records.`,
+      });
+
+      setNewSuperAdminName('');
+      setNewSuperAdminEmail('');
+      setNewSuperAdminPhone('');
+      setNewSuperAdminPassword('');
+      setNewSuperAdminConfirmPassword('');
+      setShowCreateSuperAdminModal(false);
+    } catch (err: any) {
+      setCreateSuperAdminError('Exception during Super Admin creation: ' + (err?.message || err));
+    } finally {
+      setIsCreatingSuperAdmin(false);
+    }
+  };
 
   const handleAddStaff = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -423,16 +501,20 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               onClick={() => {
-                const unlinked = staff.find((s) => !s.authUid || s.authUid === s.id) || staff[0];
-                setLinkingStaffUser(unlinked || null);
-                setLinkUidInput(unlinked?.authUid || '');
-                setLinkStaffError(null);
+                setCreateSuperAdminError(null);
+                setNewSuperAdminName('');
+                setNewSuperAdminEmail('');
+                setNewSuperAdminPhone('');
+                setNewSuperAdminPassword('');
+                setNewSuperAdminConfirmPassword('');
+                setShowCreateSuperAdminModal(true);
               }}
-              className="inline-flex items-center gap-1.5 text-xs font-bold text-gray-800 bg-gray-100 hover:bg-gray-200 border border-gray-300 px-3.5 py-2.5 rounded-xl transition-all cursor-pointer shadow-xs"
-              title="Link or synchronize any staff member using their Firebase Auth UID"
+              id="create-super-admin-btn"
+              className="inline-flex items-center gap-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 px-4 py-2.5 rounded-xl shadow-md shadow-red-500/20 transition-all cursor-pointer"
+              title="Exclusively create a new authorized Super Admin in Firebase Authentication & Firestore"
             >
-              <ShieldCheck className="w-4 h-4 text-red-600" />
-              <span>Link Firebase UID</span>
+              <ShieldAlert className="w-4 h-4 text-white" />
+              <span>Create Super Admin</span>
             </button>
             <button
               onClick={() => {
@@ -440,7 +522,7 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
                 setShowAddModal(true);
               }}
               id="add-staff-member-btn"
-              className="inline-flex items-center gap-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 px-4 py-2.5 rounded-xl shadow-md shadow-red-500/20 transition-all cursor-pointer"
+              className="inline-flex items-center gap-2 text-xs font-bold text-gray-800 bg-gray-100 hover:bg-gray-200 border border-gray-300 px-3.5 py-2.5 rounded-xl transition-all cursor-pointer shadow-xs"
             >
               <Plus className="w-4 h-4" />
               <span>Add Counsellor / Staff</span>
@@ -1136,6 +1218,146 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
                   className="px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold shadow-md shadow-red-500/20 disabled:opacity-50 cursor-pointer"
                 >
                   {isAddingStaff ? 'Creating...' : 'Create Staff Account'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Dedicated Super Admin Creation Modal (Requirement 4) */}
+      {showCreateSuperAdminModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl p-6 border border-gray-200 shadow-2xl max-w-md w-full space-y-4 my-8">
+            <div className="flex items-center justify-between pb-3 border-b border-gray-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-red-100 text-red-700 flex items-center justify-center border border-red-200 shrink-0">
+                  <ShieldAlert className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-gray-950">Create New Super Admin</h3>
+                  <p className="text-[11px] text-gray-500">
+                    Provisions real Firebase Authentication and Firestore security profile
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCreateSuperAdminModal(false)}
+                className="text-gray-400 hover:text-gray-700 font-bold text-sm cursor-pointer p-1"
+              >
+                ✕
+              </button>
+            </div>
+
+            {createSuperAdminError && (
+              <div className="p-3 bg-red-50 border border-red-200 text-red-800 rounded-xl text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
+                <span className="font-semibold">{createSuperAdminError}</span>
+              </div>
+            )}
+
+            <div className="p-3 bg-gray-50 border border-gray-200 rounded-xl text-[11px] text-gray-600 space-y-1">
+              <span className="font-bold text-gray-800">Independent Credential Guarantee:</span>
+              <p>
+                This form is exclusively for creating a new independent Super Admin account. Existing Super Admins and passwords are not displayed, touched, or exposed.
+              </p>
+            </div>
+
+            <form onSubmit={handleCreateSuperAdmin} className="space-y-3.5 text-xs">
+              <div>
+                <label className="block font-bold text-gray-800 mb-1">
+                  Full Name <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Dr. Aminat Adeleke"
+                  value={newSuperAdminName}
+                  onChange={(e) => setNewSuperAdminName(e.target.value)}
+                  className="w-full p-2.5 rounded-xl border border-gray-300 bg-white focus:outline-none focus:ring-2 focus:ring-red-500 text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-gray-800 mb-1">
+                  Super Admin Email Address <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="email"
+                  required
+                  placeholder="admin.name@gamblepause.org"
+                  value={newSuperAdminEmail}
+                  onChange={(e) => setNewSuperAdminEmail(e.target.value)}
+                  className="w-full p-2.5 rounded-xl border border-gray-300 bg-white focus:outline-none focus:ring-2 focus:ring-red-500 text-xs"
+                />
+                <p className="text-[10px] text-gray-400 mt-0.5">
+                  Must be a unique email address not already registered.
+                </p>
+              </div>
+
+              <div>
+                <label className="block font-bold text-gray-800 mb-1">
+                  Phone Number
+                </label>
+                <input
+                  type="tel"
+                  placeholder="+234 803 000 0000"
+                  value={newSuperAdminPhone}
+                  onChange={(e) => setNewSuperAdminPhone(e.target.value)}
+                  className="w-full p-2.5 rounded-xl border border-gray-300 bg-white focus:outline-none focus:ring-2 focus:ring-red-500 text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-gray-800 mb-1">
+                  Master Password (min 6 chars) <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="password"
+                  required
+                  placeholder="Create master password"
+                  value={newSuperAdminPassword}
+                  onChange={(e) => setNewSuperAdminPassword(e.target.value)}
+                  className="w-full p-2.5 rounded-xl border border-gray-300 bg-white focus:outline-none focus:ring-2 focus:ring-red-500 text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-gray-800 mb-1">
+                  Confirm Password <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="password"
+                  required
+                  placeholder="Confirm master password"
+                  value={newSuperAdminConfirmPassword}
+                  onChange={(e) => setNewSuperAdminConfirmPassword(e.target.value)}
+                  className="w-full p-2.5 rounded-xl border border-gray-300 bg-white focus:outline-none focus:ring-2 focus:ring-red-500 text-xs"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-gray-100">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateSuperAdminModal(false)}
+                  className="px-4 py-2 rounded-xl border border-gray-200 text-gray-600 font-bold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isCreatingSuperAdmin}
+                  className="px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold shadow-md shadow-red-500/20 disabled:opacity-50 cursor-pointer flex items-center gap-2"
+                >
+                  {isCreatingSuperAdmin ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      <span>Creating Account...</span>
+                    </>
+                  ) : (
+                    <span>Create Super Admin Account</span>
+                  )}
                 </button>
               </div>
             </form>

@@ -61,7 +61,7 @@ export function getAdminFirestoreInstance(): Firestore | null {
     const databaseId =
       process.env.FIREBASE_DATABASE_ID ||
       process.env.VITE_FIREBASE_DATABASE_ID ||
-      'ai-studio-gamblepauseclien-cde82668-4f2d-49c6-ace1-d40fa583bceb';
+      '(default)';
 
     try {
       return getFirestore(app, databaseId);

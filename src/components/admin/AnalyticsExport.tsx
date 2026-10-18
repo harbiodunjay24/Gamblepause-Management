@@ -20,7 +20,7 @@ import {
   HelpCircle,
   ChevronRight,
 } from 'lucide-react';
-import { dataService, isHistoricalMigratedClient } from '../../services/dataService';
+import { dataService, isHistoricalMigratedClient, isGenuineClient } from '../../services/dataService';
 import { StaffUser, ClientStatus, Client } from '../../types';
 import { NIGERIAN_STATES } from '../../data/demoData';
 import {
@@ -57,8 +57,8 @@ export const AnalyticsExport: React.FC<AnalyticsExportProps> = ({ currentUser })
     ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org'].includes(currentUser.email.toLowerCase())
   );
 
-  // Raw data from dataService
-  const allClients = dataService.getClients();
+  // Raw data from dataService (filtered to genuine clients for strict consistency)
+  const allClients = useMemo(() => dataService.getClients().filter(isGenuineClient), [dataService.getClients()]);
   const allSubmissions = dataService.getSubmissions();
   const allAssignments = dataService.getCounsellorAssignments();
   const allCaseNotes = dataService.getAllCaseNotes();

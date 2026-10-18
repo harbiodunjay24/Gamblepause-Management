@@ -31,7 +31,7 @@ service cloud.firestore {
 
     function isAnalyst() {
       return isAuthenticated() && (
-        request.auth.token.email in ['harbiodunjay2027@gmail.com'] ||
+        request.auth.token.email in ['harbiodunjay2027@gmail.com', 'harbiodunjay20@gmail.com'] ||
         (hasUserData() && (getUserData().role == 'Analyst' || getUserData().role == 'Analyst / Viewer' || getUserData().role == 'Viewer'))
       );
     }

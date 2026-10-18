@@ -76,6 +76,8 @@ function cleanForFirestore<T>(data: T): T {
   return cleaned as any;
 }
 
+export type SyncStatus = 'loading' | 'synced' | 'syncing' | 'stale' | 'error';
+
 class DataService {
   private clients: Client[] = [];
   private forms: FormDefinition[] = [];
@@ -96,6 +98,11 @@ class DataService {
   private firestoreAssessmentResponsesUnsubscribe: (() => void) | null = null;
   private firestoreSyncActive: boolean = false;
   private authoritativeLoaded: boolean = false;
+  private isServerConfirmed: boolean = false;
+  private syncStatus: SyncStatus = 'loading';
+  private lastSyncTime: Date | null = null;
+  private syncError: string | null = null;
+  private offlineFallbackTimeout: any = null;
   private assessmentAccessMode: AssessmentAccessMode = 'scheduled';
 
   constructor() {
@@ -108,6 +115,8 @@ class DataService {
     authService.subscribe((user) => {
       if (user) {
         this.authoritativeLoaded = false;
+        this.isServerConfirmed = false;
+        this.syncStatus = 'loading';
         this.syncAllFromFirestore();
         if (user.role === 'Super Admin') {
           this.reconcileCanonicalWorkflowIfSuperAdmin().catch(() => {});
@@ -116,6 +125,8 @@ class DataService {
         this.clearFirestoreListeners();
         this.clients = [];
         this.authoritativeLoaded = false;
+        this.isServerConfirmed = false;
+        this.syncStatus = 'loading';
         try {
           localStorage.removeItem(STORAGE_KEYS.CLIENTS);
         } catch {}
@@ -125,6 +136,10 @@ class DataService {
   }
 
   public clearFirestoreListeners(): void {
+    if (this.offlineFallbackTimeout) {
+      clearTimeout(this.offlineFallbackTimeout);
+      this.offlineFallbackTimeout = null;
+    }
     if (this.firestoreClientsUnsubscribe) {
       this.firestoreClientsUnsubscribe();
       this.firestoreClientsUnsubscribe = null;
@@ -146,14 +161,27 @@ class DataService {
       this.firestoreAssessmentResponsesUnsubscribe = null;
     }
     this.firestoreSyncActive = false;
+    this.isServerConfirmed = false;
   }
 
   public isAuthoritativeLoaded(): boolean {
     return this.authoritativeLoaded;
   }
 
+  public getSyncStatus(): SyncStatus {
+    return this.syncStatus;
+  }
+
+  public getLastSyncTime(): Date | null {
+    return this.lastSyncTime;
+  }
+
+  public getSyncError(): string | null {
+    return this.syncError;
+  }
+
   public async ensureAuthoritativeData(): Promise<void> {
-    if (this.authoritativeLoaded) return;
+    if (this.authoritativeLoaded && this.isServerConfirmed) return;
     await this.syncAllFromFirestore();
   }
 
@@ -189,7 +217,12 @@ class DataService {
         this.syncAssignmentsFromFirestore(),
         this.syncNotificationsFromFirestore()
       );
-    } else if (user.role === 'Counsellor' || user.role === 'Staff' || user.role === 'Analyst / Viewer') {
+    } else if (
+      user.role === 'Counsellor' ||
+      user.role === 'Staff' ||
+      user.role === 'Analyst / Viewer' ||
+      user.role === 'Analyst'
+    ) {
       // Staff / Counsellors: sync staff, assigned clients, responses, assignments, and notifications
       tasks.push(
         this.syncClientsFromFirestore(),
@@ -579,9 +612,23 @@ class DataService {
         this.firestoreClientsUnsubscribe = null;
       }
 
+      // Start offline fallback timer in case server handshake is delayed
+      if (this.offlineFallbackTimeout) clearTimeout(this.offlineFallbackTimeout);
+      this.offlineFallbackTimeout = setTimeout(() => {
+        if (!this.isServerConfirmed && this.clients.length > 0) {
+          console.warn('[DataService] Server handshake delayed. Operating in offline/cached mode with stale status.');
+          this.authoritativeLoaded = true;
+          this.syncStatus = 'stale';
+          this.notify();
+        }
+      }, 3500);
+
       this.firestoreClientsUnsubscribe = onSnapshot(
         clientsCol,
+        { includeMetadataChanges: true },
         (snapshot) => {
+          const isFromCache = snapshot.metadata.fromCache;
+
           const realtimeClients: Client[] = [];
           snapshot.forEach((docSnap) => {
             const data = docSnap.data() as Client;
@@ -592,22 +639,54 @@ class DataService {
               });
             }
           });
-          this.clients = realtimeClients.sort((a, b) => {
+          const sorted = realtimeClients.sort((a, b) => {
             const timeA = new Date(a.registrationDate).getTime() || 0;
             const timeB = new Date(b.registrationDate).getTime() || 0;
             return timeB - timeA;
           });
-          this.authoritativeLoaded = true;
+
+          // Prevent partial or small cached sets (e.g. 4 clients) from masquerading as authoritative
+          if (isFromCache && !this.isServerConfirmed) {
+            if (sorted.length >= 50) {
+              this.clients = sorted;
+              this.authoritativeLoaded = true;
+              this.syncStatus = 'syncing';
+            } else {
+              // Staging only - do not mark authoritativeLoaded so loading spinner prevents flashing '4'
+              this.syncStatus = 'syncing';
+            }
+          } else {
+            // Server confirmed snapshot (or local write after server confirmation)
+            if (this.offlineFallbackTimeout) {
+              clearTimeout(this.offlineFallbackTimeout);
+              this.offlineFallbackTimeout = null;
+            }
+            this.isServerConfirmed = true;
+            this.clients = sorted;
+            this.authoritativeLoaded = true;
+            this.syncStatus = 'synced';
+            this.lastSyncTime = new Date();
+            this.syncError = null;
+          }
+
           this.saveToStorage();
           this.notify();
         },
         (err) => {
           console.warn('[DataService] Firestore real-time clients listener warning:', err?.message || err);
+          this.syncStatus = 'error';
+          this.syncError = err?.message || 'Firestore connection error';
+          if (this.clients.length > 0) {
+            this.authoritativeLoaded = true;
+          }
+          this.notify();
         }
       );
       this.firestoreSyncActive = true;
     } catch (err: any) {
       console.warn('[DataService] Firestore clients sync notice:', err?.message || err);
+      this.syncStatus = 'error';
+      this.syncError = err?.message || 'Sync initialization error';
     }
   }
 
@@ -622,6 +701,7 @@ class DataService {
       (user.role === 'Super Admin' ||
         user.role === 'Counsellor' ||
         user.role === 'Staff' ||
+        user.role === 'Analyst' ||
         user.role === 'Analyst / Viewer' ||
         ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org', 'stevobenjo@gmail.com'].includes(
           user.email?.toLowerCase() || ''
@@ -650,6 +730,17 @@ class DataService {
           usersSnap.forEach((docSnap) => {
             const u = docSnap.data();
             if (u && u.role && u.role !== 'Client') {
+              const uEmail = (u.email || '').toLowerCase().trim();
+              if (
+                docSnap.id === 'counsellor-micheal' ||
+                docSnap.id === 'counsellor-celia' ||
+                docSnap.id === 'IyLiOsrXVTQM1o3Z4fQIKhkRnfR2' ||
+                docSnap.id === '6fpOmyu1EXYMoB5cp8Gtohm6ih32' ||
+                uEmail === 'micheal.akinniku@gamblepause.org' ||
+                uEmail === 'celia.badmus@gamblepause.org'
+              ) {
+                return;
+              }
               const existing = firestoreStaff.find(
                 (s) => s.authUid === docSnap.id || (u.email && s.email?.toLowerCase() === u.email?.toLowerCase())
               );
@@ -689,17 +780,35 @@ class DataService {
 
   private mergeFirestoreStaff(firestoreStaff: StaffUser[]): void {
     if (!Array.isArray(firestoreStaff) || firestoreStaff.length === 0) return;
+    const decommissionedStaffIds = new Set(['counsellor-micheal', 'counsellor-celia']);
+    const decommissionedEmails = new Set([
+      'micheal.akinniku@gamblepause.org',
+      'celia.badmus@gamblepause.org',
+    ]);
+
     const staffMap = new Map<string, StaffUser>();
-    for (const s of this.staff) {
-      staffMap.set(s.id, s);
-    }
+
+    // 1. Authoritative Firestore staff first
     for (const fs of firestoreStaff) {
-      staffMap.set(fs.id, {
-        ...(staffMap.get(fs.id) || {}),
-        ...fs,
-      });
+      if (decommissionedStaffIds.has(fs.id) || decommissionedEmails.has(fs.email?.toLowerCase())) {
+        continue;
+      }
+      staffMap.set(fs.id, fs);
     }
-    this.staff = Array.from(staffMap.values());
+
+    // 2. Only preserve non-decommissioned local staff (e.g. bootstrap Super Admins)
+    for (const s of this.staff) {
+      if (decommissionedStaffIds.has(s.id) || decommissionedEmails.has(s.email?.toLowerCase())) {
+        continue;
+      }
+      if (!staffMap.has(s.id)) {
+        staffMap.set(s.id, s);
+      }
+    }
+
+    this.staff = Array.from(staffMap.values()).filter(
+      (s) => !decommissionedStaffIds.has(s.id) && !decommissionedEmails.has(s.email?.toLowerCase())
+    );
     this.cleanseStaleStaff();
     this.saveToStorage();
     this.notify();
@@ -1198,37 +1307,20 @@ class DataService {
 
   private cleanseStaleStaff() {
     const fakeNames = ['counsellor a', 'counsellor b', 'demo counsellor', 'dr. example', 'sarah', 'john'];
-    this.staff = this.staff.filter((s) => !fakeNames.includes(s.name.trim().toLowerCase()));
+    const decommissionedStaffIds = new Set(['counsellor-micheal', 'counsellor-celia']);
+    const decommissionedEmails = new Set([
+      'micheal.akinniku@gamblepause.org',
+      'celia.badmus@gamblepause.org',
+    ]);
 
-    // Ensure the 3 real GamblePause counsellors are present as Active counsellors
-    const realCounsellors = [
-      { id: 'counsellor-benjamin', name: 'Benjamin', email: 'benjamin@gamblepause.org', phone: '+234 809 111 2233', whatsappNumber: '+234 809 111 2233' },
-      { id: 'counsellor-micheal', name: 'Micheal Akinniku', email: 'micheal.akinniku@gamblepause.org', phone: '+234 812 333 4455', whatsappNumber: '+234 812 333 4455' },
-      { id: 'counsellor-celia', name: 'Celia Badmus', email: 'celia.badmus@gamblepause.org', phone: '+234 818 555 6677', whatsappNumber: '+234 818 555 6677' },
-    ];
-
-    for (const rc of realCounsellors) {
-      const idx = this.staff.findIndex((s) => s.id === rc.id || s.email.toLowerCase() === rc.email.toLowerCase());
-      if (idx === -1) {
-        this.staff.push({
-          id: rc.id,
-          name: rc.name,
-          email: rc.email,
-          phone: rc.phone,
-          whatsappNumber: rc.whatsappNumber,
-          role: 'Counsellor',
-          assignedClientsCount: 0,
-          active: true,
-        });
-      } else {
-        this.staff[idx].name = rc.name;
-        this.staff[idx].role = 'Counsellor';
-        this.staff[idx].active = this.staff[idx].active !== false;
-        if (!this.staff[idx].whatsappNumber) {
-          this.staff[idx].whatsappNumber = rc.whatsappNumber;
-        }
-      }
-    }
+    this.staff = this.staff.filter((s) => {
+      const cleanName = s.name.trim().toLowerCase();
+      const cleanEmail = (s.email || '').trim().toLowerCase();
+      if (fakeNames.includes(cleanName)) return false;
+      if (decommissionedStaffIds.has(s.id)) return false;
+      if (decommissionedEmails.has(cleanEmail)) return false;
+      return true;
+    });
   }
 
   /**
@@ -1542,7 +1634,7 @@ class DataService {
     } else if (user.role === 'Client') {
       // Client sees ONLY their own client record (by clientId or matching authUid)
       return this.clients.filter((c) => c.id === user.clientId || c.authUid === user.id);
-    } else if (user.role === 'Staff' || user.role === 'Analyst / Viewer') {
+    } else if (user.role === 'Staff' || user.role === 'Analyst / Viewer' || user.role === 'Analyst') {
       result = [...this.clients];
     }
 
@@ -1612,7 +1704,7 @@ class DataService {
     const client = this.clients.find((c) => c.id === id);
     if (!client) return undefined;
 
-    if (user.role === 'Super Admin' || user.role === 'Staff' || user.role === 'Analyst / Viewer') {
+    if (user.role === 'Super Admin' || user.role === 'Staff' || user.role === 'Analyst / Viewer' || user.role === 'Analyst') {
       return client;
     }
 
@@ -2771,6 +2863,140 @@ class DataService {
     };
   }
 
+  /**
+   * Authoritative caseload audit for a counsellor
+   * Distinguishes active/in-progress clients needing reassignment from historical completed clients.
+   */
+  public getCounsellorCaseloadSummary(counsellorId: string): {
+    counsellor: StaffUser | null;
+    activeClients: Client[];
+    completedClients: Client[];
+    totalClients: Client[];
+    activeCaseloadCount: number;
+    totalCaseloadCount: number;
+  } {
+    const member = this.staff.find((s) => s.id === counsellorId || s.authUid === counsellorId);
+    if (!member) {
+      return {
+        counsellor: null,
+        activeClients: [],
+        completedClients: [],
+        totalClients: [],
+        activeCaseloadCount: 0,
+        totalCaseloadCount: 0,
+      };
+    }
+
+    const matchesThisCounsellor = (c: Client) => {
+      if (c.assignedCounsellorId && (c.assignedCounsellorId === member.id || (member.authUid && c.assignedCounsellorId === member.authUid))) {
+        return true;
+      }
+      const cleanName = (member.name || '').trim().toLowerCase();
+      if (c.assignedCounsellorName && cleanName) {
+        const cName = c.assignedCounsellorName.trim().toLowerCase();
+        if (cName === cleanName) return true;
+        const firstPart = cleanName.split(' ')[0];
+        if (firstPart.length > 2 && cName.includes(firstPart)) return true;
+      }
+      return false;
+    };
+
+    const assigned = this.clients.filter(matchesThisCounsellor);
+    const activeClients = assigned.filter((c) => c.status !== 'Completed' && c.status !== 'Closed');
+    const completedClients = assigned.filter((c) => c.status === 'Completed' || c.status === 'Closed');
+
+    return {
+      counsellor: member,
+      activeClients,
+      completedClients,
+      totalClients: assigned,
+      activeCaseloadCount: activeClients.length,
+      totalCaseloadCount: assigned.length,
+    };
+  }
+
+  /**
+   * Batched, authoritative client reassignment from an outgoing counsellor to eligible replacement counsellors.
+   * Updates Firestore clients, notifications, assignment history, and in-memory state.
+   */
+  public async reassignCounsellorCaseloadBatch(params: {
+    outgoingCounsellorId: string;
+    assignments: { clientId: string; newCounsellorId: string }[];
+    reason?: string;
+  }): Promise<{
+    success: boolean;
+    reassignedCount: number;
+    remainingActiveCount: number;
+    error?: string;
+  }> {
+    const user = authService.getCurrentUser();
+    if (!user || user.role !== 'Super Admin') {
+      return {
+        success: false,
+        reassignedCount: 0,
+        remainingActiveCount: 0,
+        error: 'Unauthorized: Only Super Admins can execute batch caseload reassignments.',
+      };
+    }
+
+    const { outgoingCounsellorId, assignments, reason } = params;
+    let reassignedCount = 0;
+
+    for (const item of assignments) {
+      const res = await this.assignCounsellor(
+        item.clientId,
+        item.newCounsellorId,
+        reason || `Authoritative caseload transfer from inactive counsellor ${outgoingCounsellorId}`
+      );
+      if (res.success) {
+        reassignedCount++;
+      } else {
+        return {
+          success: false,
+          reassignedCount,
+          remainingActiveCount: assignments.length - reassignedCount,
+          error: `Failed to reassign client ${item.clientId}: ${res.error}`,
+        };
+      }
+    }
+
+    const summary = this.getCounsellorCaseloadSummary(outgoingCounsellorId);
+
+    return {
+      success: true,
+      reassignedCount,
+      remainingActiveCount: summary.activeCaseloadCount,
+    };
+  }
+
+  /**
+   * Safe 4-Step Decommission & Removal Workflow
+   * Verifies that remaining active caseload is 0 before permitting permanent removal.
+   * Preserves historical completed client records, notes, and audit trails.
+   */
+  public async safeDecommissionCounsellorWorkflow(params: {
+    counsellorId: string;
+    confirmationText: string;
+  }): Promise<{
+    success: boolean;
+    error?: string;
+    message?: string;
+    authDeleted?: boolean;
+  }> {
+    const summary = this.getCounsellorCaseloadSummary(params.counsellorId);
+    if (summary.activeCaseloadCount > 0) {
+      return {
+        success: false,
+        error: `Cannot decommission counsellor: ${summary.activeCaseloadCount} active client(s) remain assigned. Please reassign all active clients first.`,
+      };
+    }
+
+    return this.deleteCounsellorPermanent(
+      params.counsellorId,
+      params.confirmationText
+    );
+  }
+
   public getCounsellorNotifications(counsellorId?: string, counsellorName?: string): NotificationLog[] {
     const user = authService.getCurrentUser();
     const targetId = counsellorId || user?.id;
@@ -3393,7 +3619,7 @@ class DataService {
     const user = authService.getCurrentUser();
     if (!user) return [];
 
-    if (user.role === 'Super Admin') {
+    if (user.role === 'Super Admin' || user.role === 'Analyst' || user.role === 'Analyst / Viewer' || user.role === 'Staff') {
       return [...this.submissions].sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
     }
 
@@ -3433,7 +3659,7 @@ class DataService {
         .sort((a, b) => new Date(a.submittedAt).getTime() - new Date(b.submittedAt).getTime());
     }
 
-    if (user.role === 'Super Admin' || user.role === 'Staff') {
+    if (user.role === 'Super Admin' || user.role === 'Staff' || user.role === 'Analyst' || user.role === 'Analyst / Viewer') {
       return this.submissions
         .filter((s) => s.clientId === clientId)
         .sort((a, b) => new Date(a.submittedAt).getTime() - new Date(b.submittedAt).getTime());
@@ -4490,9 +4716,11 @@ export function matchClientSearch(client: Client, queryText: string): boolean {
   const combinedName = `${firstName} ${lastName} ${preferredName} ${fullName}`.toLowerCase();
   const email = (client.email || '').toLowerCase();
 
-  const phone = (client.phone || '').replace(/[^0-9]/g, '');
+  const rawPhone = (client.phone || '').toLowerCase();
+  const isPhoneQuery = /^[\d\s+\-().]+$/.test(q);
   const qDigits = q.replace(/[^0-9]/g, '');
-  const phoneMatch = qDigits.length > 0 && phone.includes(qDigits);
+  const phoneDigits = rawPhone.replace(/[^0-9]/g, '');
+  const phoneMatch = rawPhone.includes(q) || (isPhoneQuery && qDigits.length >= 3 && phoneDigits.includes(qDigits));
 
   const location = `${client.location || ''} ${client.state || ''} ${client.country || ''} ${client.address || ''}`.toLowerCase();
   const counsellor = `${client.assignedCounsellorName || ''} ${client.assignedCounsellorId || ''}`.toLowerCase();

@@ -21,29 +21,39 @@
       "active": true,
       "status": "Active",
       "dateAdded": "2026-01-01T00:00:00.000Z"
-
     },
     {
-      "id": "counsellor-micheal",
-      "name": "Micheal Akinniku",
-      "email": "micheal.akinniku@gamblepause.org",
-      "phone": "+234 802 333 4455",
+      "id": "counsellor-1791797996969",
+      "name": "Ifegbolapo Bakare",
+      "email": "ifegbolapo@gamblepause.com",
+      "phone": "+234 812 000 1122",
       "role": "Counsellor",
       "assignedClientsCount": 1,
       "active": true,
       "status": "Active",
-      "dateAdded": "2026-01-20T10:00:00.000Z"
+      "dateAdded": "2026-01-15T00:00:00.000Z"
     },
     {
-      "id": "counsellor-celia",
-      "name": "Celia Badmus",
-      "email": "celia.badmus@gamblepause.org",
-      "phone": "+234 803 555 6677",
+      "id": "counsellor-1791977207765",
+      "name": "Dr Deborah DEMURIN",
+      "email": "demurindeborah1@gmail.com",
+      "phone": "+234 803 111 3344",
       "role": "Counsellor",
       "assignedClientsCount": 1,
       "active": true,
       "status": "Active",
-      "dateAdded": "2026-02-01T11:00:00.000Z"
+      "dateAdded": "2026-01-16T00:00:00.000Z"
+    },
+    {
+      "id": "staff-1792136736084",
+      "name": "Abudu Maryam Ariyike",
+      "email": "mariamayomide1440@gmail.com",
+      "phone": "+234 802 444 5566",
+      "role": "Counsellor",
+      "assignedClientsCount": 1,
+      "active": true,
+      "status": "Active",
+      "dateAdded": "2026-01-18T00:00:00.000Z"
     }
   ],
   "credentials": {
@@ -77,39 +87,6 @@
       "userId": "staff-superadmin-2",
       "role": "Super Admin",
       "name": "Ladipo Abiose",
-      "active": true
-
-    },
-    "micheal.akinniku": {
-      "usernameOrEmail": "Micheal.Akinniku",
-      "hash": "f6e53ad09bb7f33eb59a39bc7ad3b6890c2af3f480e421009577208626614061",
-      "userId": "counsellor-micheal",
-      "role": "Counsellor",
-      "name": "Micheal Akinniku",
-      "active": true
-    },
-    "micheal.akinniku@gamblepause.org": {
-      "usernameOrEmail": "Micheal.Akinniku",
-      "hash": "f6e53ad09bb7f33eb59a39bc7ad3b6890c2af3f480e421009577208626614061",
-      "userId": "counsellor-micheal",
-      "role": "Counsellor",
-      "name": "Micheal Akinniku",
-      "active": true
-    },
-    "celia.badmus": {
-      "usernameOrEmail": "Celia.Badmus",
-      "hash": "f6e53ad09bb7f33eb59a39bc7ad3b6890c2af3f480e421009577208626614061",
-      "userId": "counsellor-celia",
-      "role": "Counsellor",
-      "name": "Celia Badmus",
-      "active": true
-    },
-    "celia.badmus@gamblepause.org": {
-      "usernameOrEmail": "Celia.Badmus",
-      "hash": "f6e53ad09bb7f33eb59a39bc7ad3b6890c2af3f480e421009577208626614061",
-      "userId": "counsellor-celia",
-      "role": "Counsellor",
-      "name": "Celia Badmus",
       "active": true
     }
   },
@@ -166,8 +143,8 @@
       "nextAssessmentId": "form-assessment-2",
       "nextAssessmentName": "GPA Follow-up Assessment 2: 2-Week Check-in",
       "nextAssessmentDueDate": "2026-10-20T07:43:29.262Z",
-      "assignedCounsellorId": "counsellor-micheal",
-      "assignedCounsellorName": "Micheal Akinniku",
+      "assignedCounsellorId": "counsellor-1791977207765",
+      "assignedCounsellorName": "Dr Deborah DEMURIN",
       "lastActivityDate": "2026-02-15T09:00:00.000Z",
       "totalAssessmentsCompleted": 1,
       "totalAssessmentsOverdue": 0,
@@ -196,8 +173,8 @@
       "nextAssessmentId": "form-recovery-1",
       "nextAssessmentName": "GPA Recovery Assessment 1: Intake & Baseline",
       "nextAssessmentDueDate": "2026-10-18T07:43:29.262Z",
-      "assignedCounsellorId": "counsellor-celia",
-      "assignedCounsellorName": "Celia Badmus",
+      "assignedCounsellorId": "counsellor-1791797996969",
+      "assignedCounsellorName": "Ifegbolapo Bakare",
       "lastActivityDate": "2026-02-18T11:15:00.000Z",
       "totalAssessmentsCompleted": 0,
       "totalAssessmentsOverdue": 0,
@@ -207,6 +184,32 @@
   ],
   "submissions": [],
   "assignments": [
+    {
+      "id": "asgn-reconcile-micheal",
+      "clientId": "GP-2026-002",
+      "clientName": "Aminat Bello",
+      "previousCounsellorId": "counsellor-micheal",
+      "previousCounsellorName": "Micheal Akinniku",
+      "newCounsellorId": "counsellor-1791977207765",
+      "newCounsellorName": "Dr Deborah DEMURIN",
+      "changedById": "staff-superadmin-2",
+      "changedByName": "Ladipo Abiose",
+      "changedAt": "2026-10-18T12:26:44.569Z",
+      "reason": "Authoritative transfer due to decommissioning of inactive counsellor"
+    },
+    {
+      "id": "asgn-reconcile-celia",
+      "clientId": "GP-2026-003",
+      "clientName": "Emeka Nwosu",
+      "previousCounsellorId": "counsellor-celia",
+      "previousCounsellorName": "Celia Badmus",
+      "newCounsellorId": "counsellor-1791797996969",
+      "newCounsellorName": "Ifegbolapo Bakare",
+      "changedById": "staff-superadmin-2",
+      "changedByName": "Ladipo Abiose",
+      "changedAt": "2026-10-18T12:26:44.570Z",
+      "reason": "Authoritative transfer due to decommissioning of inactive counsellor"
+    },
     {
       "id": "assign-init-1",
       "clientId": "GP-2026-001",

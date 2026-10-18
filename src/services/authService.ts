@@ -133,24 +133,10 @@ class AuthService {
 
           if (superAdminBootstrapEmails.includes(cleanEmail)) {
             role = 'Super Admin';
-          } else if (!role) {
-            if (
-              cleanEmail === 'micheal.akinniku@gamblepause.org' ||
-              cleanEmail === 'celia.badmus@gamblepause.org'
-            ) {
-              role = 'Counsellor';
-            } else if (cleanEmail.endsWith('@gamblepause.org')) {
-              role = 'Staff';
-            }
           }
 
           let clientId: string | undefined = this.currentUser?.clientId;
-          const canonicalCounsellorNames: Record<string, string> = {
-            'micheal.akinniku@gamblepause.org': 'Micheal Akinniku',
-            'celia.badmus@gamblepause.org': 'Celia Badmus',
-          };
           let displayName =
-            canonicalCounsellorNames[cleanEmail] ||
             this.currentUser?.name ||
             fbUser.displayName ||
             fbUser.email?.split('@')[0] ||
@@ -422,6 +408,8 @@ class AuthService {
       'celia': 'celia.badmus@gamblepause.org',
       'biodun.analyst': 'harbiodunjay2027@gmail.com',
       'analyst': 'harbiodunjay2027@gmail.com',
+      'harbiodunjay20': 'harbiodunjay2027@gmail.com',
+      'harbiodunjay2027': 'harbiodunjay2027@gmail.com',
     };
 
     if (usernameMap[trimmed]) {
@@ -495,24 +483,10 @@ class AuthService {
       let role: AuthUser['role'] = 'Client';
       if (isSuperAdminEmail) {
         role = 'Super Admin';
-      } else if (
-        cleanEmail === 'micheal.akinniku@gamblepause.org' ||
-        cleanEmail === 'celia.badmus@gamblepause.org'
-      ) {
-        role = 'Counsellor';
-      } else if (cleanEmail.endsWith('@gamblepause.org')) {
-        role = 'Staff';
       }
 
       let clientId: string | undefined = undefined;
-      const canonicalCounsellorNames: Record<string, string> = {
-        'micheal.akinniku@gamblepause.org': 'Micheal Akinniku',
-        'celia.badmus@gamblepause.org': 'Celia Badmus',
-      };
-      let displayName =
-        canonicalCounsellorNames[cleanEmail] ||
-        fbUser.displayName ||
-        cleanEmail.split('@')[0];
+      let displayName = fbUser.displayName || cleanEmail.split('@')[0];
       let isActive = true;
       let isDeactivated = false;
 
@@ -965,6 +939,34 @@ class AuthService {
   }
 
   /**
+   * Register initial credentials for newly provisioned staff / superadmin
+   */
+  public async registerInitialCredentials(
+    userId: string,
+    email: string,
+    role: UserRole,
+    name: string,
+    passwordAttempt: string
+  ): Promise<void> {
+    const hash = await hashPassword(passwordAttempt);
+    const emailKey = email.toLowerCase().trim();
+    const cred: StoredCredential = {
+      usernameOrEmail: emailKey,
+      hash,
+      userId,
+      role,
+      name,
+      active: true,
+    };
+    this.credentials[emailKey] = cred;
+    const usernameKey = emailKey.split('@')[0];
+    if (usernameKey) {
+      this.credentials[usernameKey] = cred;
+    }
+    this.saveCredentials();
+  }
+
+  /**
    * Super Admin creates a new staff/counsellor account with real Firebase Authentication & Firestore persistence
    */
   public async createStaffAccount(
@@ -1083,6 +1085,217 @@ class AuthService {
     }
 
     return { success: true, user: updatedStaffUser };
+  }
+
+  /**
+   * Dedicated Super Admin Creation Workflow (Requirement 4)
+   * Strictly restricted to authorized Super Admins.
+   * Creates a real Firebase Authentication user and matching authorized Firestore user profile.
+   * Validates duplicate emails/usernames and never reports success unless BOTH succeed.
+   */
+  public async createSuperAdminAccount(params: {
+    name: string;
+    email: string;
+    phone?: string;
+    password: string;
+  }): Promise<{
+    success: boolean;
+    uid?: string;
+    staffId?: string;
+    error?: string;
+    message?: string;
+  }> {
+    if (!this.isSuperAdmin()) {
+      return {
+        success: false,
+        error: 'Unauthorized: Only active Super Admins are permitted to provision new Super Admin accounts.',
+      };
+    }
+
+    const cleanName = (params.name || '').trim();
+    const cleanEmail = (params.email || '').toLowerCase().trim();
+    const cleanPassword = (params.password || '').trim();
+    const cleanPhone = (params.phone || '').trim();
+
+    if (!cleanName) {
+      return { success: false, error: 'Full name is required.' };
+    }
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      return { success: false, error: 'A valid email address is required.' };
+    }
+    if (!cleanPassword || cleanPassword.length < 6) {
+      return { success: false, error: 'Password must be at least 6 characters long.' };
+    }
+
+    // 1. Check existing credentials and staff in local state
+    if (this.credentials[cleanEmail] || this.credentials[cleanEmail.split('@')[0]]) {
+      return {
+        success: false,
+        error: `An account with email "${cleanEmail}" already exists. Duplicate Super Admin accounts cannot be created.`,
+      };
+    }
+
+    // 2. Try server-side Admin SDK endpoint first if Firebase Auth session is active
+    let idToken = '';
+    try {
+      if (auth.currentUser) {
+        idToken = await auth.currentUser.getIdToken();
+      }
+    } catch (tokenErr) {
+      console.warn('[authService] ID token fetch notice:', tokenErr);
+    }
+
+    if (idToken) {
+      try {
+        const resp = await fetch('/api/admin/create-superadmin', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            name: cleanName,
+            email: cleanEmail,
+            password: cleanPassword,
+            phone: cleanPhone,
+          }),
+        });
+        const data = await resp.json();
+        if (resp.ok && data.success) {
+          // Register in local credentials so immediate login works
+          await this.registerInitialCredentials(
+            data.staffId || `staff-superadmin-${Date.now()}`,
+            cleanEmail,
+            'Super Admin',
+            cleanName,
+            cleanPassword
+          );
+          return {
+            success: true,
+            uid: data.uid,
+            staffId: data.staffId,
+            message: data.message || `Super Admin account for ${cleanName} created successfully.`,
+          };
+        } else if (resp.status === 409 || data.error?.includes('already exists')) {
+          return {
+            success: false,
+            error: data.error || `An account with email "${cleanEmail}" already exists.`,
+          };
+        }
+        if (!resp.ok && data.error && !data.error.includes('Failed to fetch')) {
+          console.warn('[authService] Server creation returned error, attempting secondary app fallback:', data.error);
+        }
+      } catch (apiErr) {
+        console.warn('[authService] /api/admin/create-superadmin fetch error:', apiErr);
+      }
+    }
+
+    // 3. Fallback to SecondaryAdminAuthApp (Direct Firebase Auth + Firestore SDK)
+    let firebaseUid = '';
+    const staffId = `staff-superadmin-${Date.now()}`;
+
+    if (isFirebaseConfigured) {
+      try {
+        const secondaryAppName = 'SecondarySuperAdminAuthApp';
+        const secondaryApp =
+          getApps().find((a) => a.name === secondaryAppName) ||
+          initializeApp(firebaseConfig, secondaryAppName);
+        const secondaryAuth = getAuth(secondaryApp);
+
+        try {
+          const cred = await createUserWithEmailAndPassword(secondaryAuth, cleanEmail, cleanPassword);
+          firebaseUid = cred.user.uid;
+          try {
+            await updateProfile(cred.user, { displayName: cleanName });
+          } catch {
+            // Non-fatal
+          }
+          await signOut(secondaryAuth);
+        } catch (fbErr: any) {
+          if (fbErr.code === 'auth/email-already-in-use') {
+            return {
+              success: false,
+              error: `An account with email "${cleanEmail}" already exists in Firebase Authentication. Duplicate accounts are forbidden.`,
+            };
+          } else if (fbErr.code === 'auth/weak-password') {
+            return { success: false, error: 'Password must be at least 6 characters long.' };
+          } else {
+            return { success: false, error: fbErr.message || 'Firebase Auth account creation failed.' };
+          }
+        }
+      } catch (authErr: any) {
+        console.error('[authService] Firebase Auth initialization error:', authErr);
+        return { success: false, error: authErr.message || 'Firebase Auth service unavailable.' };
+      }
+    }
+
+    if (!firebaseUid) {
+      return { success: false, error: 'Failed to obtain verified Firebase Authentication UID.' };
+    }
+
+    // 4. Provision Firestore security profile in both /users and /staff
+    if (db && isFirebaseConfigured) {
+      try {
+        const callerUid = auth.currentUser?.uid || 'super-admin';
+        const callerName = auth.currentUser?.displayName || this.currentUser?.name || 'Super Admin';
+
+        await setDoc(
+          doc(db, 'users', firebaseUid),
+          {
+            id: firebaseUid,
+            name: cleanName,
+            email: cleanEmail,
+            phone: cleanPhone,
+            role: 'Super Admin',
+            active: true,
+            authUid: firebaseUid,
+            createdAt: serverTimestamp(),
+            createdBy: callerUid,
+            createdByName: callerName,
+          },
+          { merge: true }
+        );
+
+        await setDoc(
+          doc(db, 'staff', staffId),
+          {
+            id: staffId,
+            name: cleanName,
+            email: cleanEmail,
+            phone: cleanPhone,
+            role: 'Super Admin',
+            assignedClientsCount: 0,
+            active: true,
+            authUid: firebaseUid,
+            createdAt: serverTimestamp(),
+            createdBy: callerUid,
+          },
+          { merge: true }
+        );
+      } catch (fsErr: any) {
+        console.error('[authService] Firestore Super Admin profile creation error:', fsErr);
+        return {
+          success: false,
+          error: `Firestore Super Admin profile creation failed: ${fsErr?.message || fsErr}. Account was not fully provisioned.`,
+        };
+      }
+    }
+
+    // 5. Register in local credentials
+    await this.registerInitialCredentials(
+      staffId,
+      cleanEmail,
+      'Super Admin',
+      cleanName,
+      cleanPassword
+    );
+
+    return {
+      success: true,
+      uid: firebaseUid,
+      staffId,
+      message: `Super Admin account for ${cleanName} (${cleanEmail}) was created successfully with verified Firebase Auth UID: ${firebaseUid}`,
+    };
   }
 
   /**

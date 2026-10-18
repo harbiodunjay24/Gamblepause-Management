@@ -27,3 +27,74 @@
   }
 }
 
+/* Print Styles for High-Contrast, Publication-Quality Report Printing */
+@media print {
+  @page {
+    margin: 12mm;
+    size: A4 portrait;
+  }
+
+  body {
+    background-color: #ffffff !important;
+    color: #0f172a !important;
+    font-size: 11pt;
+    line-height: 1.4;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  /* Hide screen-only interactive chrome */
+  header,
+  nav,
+  aside,
+  button,
+  .no-print,
+  .admin-nav-tabs,
+  input,
+  select,
+  .export-notice,
+  .pagination-controls {
+    display: none !important;
+  }
+
+  /* Expand print containers to full page width */
+  main,
+  .max-w-7xl,
+  .printable-report {
+    max-width: 100% !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+
+  /* Prevent awkward page break clipping */
+  .break-inside-avoid,
+  .kpi-card,
+  table,
+  tr,
+  .report-section {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  /* Force crisp text and borders on paper */
+  table {
+    border-collapse: collapse !important;
+    width: 100% !important;
+  }
+
+  th, td {
+    border: 1px solid #cbd5e1 !important;
+    padding: 6px 8px !important;
+  }
+
+  th {
+    background-color: #f1f5f9 !important;
+    color: #0f172a !important;
+    font-weight: 700 !important;
+  }
+}
+
+

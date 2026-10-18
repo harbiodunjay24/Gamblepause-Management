@@ -238,6 +238,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    dataService.clearFirestoreListeners();
     authService.logout();
     setCurrentUser(null);
     handleSelectClientForProfile(null);

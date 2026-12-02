@@ -1,18 +1,10 @@
 import { getAdminAuthInstance, getAdminFirestoreInstance } from '../_utils/firebaseAdmin';
-
-const SUPER_ADMIN_EMAILS = [
-  'ayodejiharbiodun24@gmail.com',
-  'ladipo.abiose@gamblepause.org',
-  'stevobenjo@gmail.com',
-];
+import { verifyCallerAccess } from '../_utils/verifyAuth';
+import { applyApiHeaders } from '../_utils/cors';
 
 export default async function handler(req: any, res: any) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-
-  if (req.method === 'OPTIONS') {
-    return res.status(204).end();
+  if (applyApiHeaders(req, res, 'POST, OPTIONS')) {
+    return;
   }
 
   if (req.method !== 'POST') {
@@ -26,35 +18,20 @@ export default async function handler(req: any, res: any) {
   }
 
   const idToken = authHeader.replace('Bearer ', '').trim();
-  let callerEmail = '';
   let callerUid = '';
   let isSuperAdmin = false;
 
   try {
-    const adminAuth = getAdminAuthInstance();
-    const decodedToken = await adminAuth.verifyIdToken(idToken);
-    callerEmail = (decodedToken.email || '').toLowerCase().trim();
-    callerUid = decodedToken.uid;
-
-    if (SUPER_ADMIN_EMAILS.includes(callerEmail) || decodedToken.role === 'Super Admin') {
-      isSuperAdmin = true;
-    } else {
-      // Check caller's user record in Firestore
-      const db = getAdminFirestoreInstance();
-      if (db) {
-        const uDoc = await db.collection('users').doc(callerUid).get();
-        if (uDoc.exists && uDoc.data()?.role === 'Super Admin') {
-          isSuperAdmin = true;
-        }
-      }
-    }
+    const caller = await verifyCallerAccess(idToken, getAdminAuthInstance(), getAdminFirestoreInstance());
+    callerUid = caller.uid;
+    isSuperAdmin = caller.isSuperAdmin;
   } catch (err: any) {
     console.warn('[Delete Auth User API] Token verification failed:', err?.message || err);
     return res.status(401).json({ success: false, error: 'Invalid or expired authentication token' });
   }
 
   if (!isSuperAdmin) {
-    return res.status(403).json({ success: false, error: 'Forbidden: Super Admin privileges required' });
+    return res.status(403).json({ success: false, error: 'Forbidden: Active Super Admin privileges required' });
   }
 
   const { authUid } = req.body || {};

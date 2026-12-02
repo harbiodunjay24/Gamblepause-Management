@@ -1,24 +1,68 @@
 import nodemailer from 'nodemailer';
 import { getAdminAuthInstance, getAdminFirestoreInstance } from '../_utils/firebaseAdmin';
+import { isRecordActive, verifyCallerAccess } from '../_utils/verifyAuth';
+import { applyApiHeaders } from '../_utils/cors';
 
-// Authoritative internal staff directory to prevent browser spoofing
+// Authoritative fallback internal staff directory used only when Firestore Admin DB is unavailable
+// Active counsellors are resolved primarily from Cloud Firestore `staff` collection
 export const TRUSTED_COUNSELLOR_DIRECTORY: Record<string, { name: string; email: string }> = {
   'counsellor-benjamin': { name: 'Benjamin', email: 'benjamin@gamblepause.org' },
-  'counsellor-micheal': { name: 'Micheal Akinniku', email: 'micheal.akinniku@gamblepause.org' },
-  'counsellor-celia': { name: 'Celia Badmus', email: 'celia.badmus@gamblepause.org' },
   'staff-superadmin': { name: 'Abiodun Ayodeji', email: 'ayodejiharbiodun24@gmail.com' },
   'staff-superadmin-2': { name: 'Ladipo Abiose', email: 'ladipo.abiose@gamblepause.org' },
 };
 
-// Authorized Super Admin emails for admin actions & transport testing
-const SUPER_ADMIN_EMAILS = [
-  'ayodejiharbiodun24@gmail.com',
-  'ladipo.abiose@gamblepause.org',
-  'stevobenjo@gmail.com',
+const ALLOWED_LINK_ORIGINS = [
+  'https://gamblepausemanagement.com',
+  'https://www.gamblepausemanagement.com',
+  'https://gamblepause.org',
+  'https://www.gamblepause.org',
 ];
 
-// Ephemeral in-flight set for serverless request concurrency protection
-const inFlightNotificationIds = new Set<string>();
+// Bounded ephemeral in-flight map (notificationId -> timestamp) to prevent unbounded memory growth
+const MAX_IN_FLIGHT_ENTRIES = 500;
+const IN_FLIGHT_TTL_MS = 10 * 60 * 1000;
+const inFlightNotificationIds = new Map<string, number>();
+
+function pruneInFlightMap() {
+  const now = Date.now();
+  for (const [key, ts] of inFlightNotificationIds.entries()) {
+    if (now - ts > IN_FLIGHT_TTL_MS) {
+      inFlightNotificationIds.delete(key);
+    }
+  }
+  while (inFlightNotificationIds.size > MAX_IN_FLIGHT_ENTRIES) {
+    const oldestKey = inFlightNotificationIds.keys().next().value;
+    if (oldestKey === undefined) break;
+    inFlightNotificationIds.delete(oldestKey);
+  }
+}
+
+function escapeHtml(value: string): string {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeAssessmentLink(rawLink: unknown): string {
+  const fallback = 'https://gamblepausemanagement.com/?view=client-assessment';
+  if (typeof rawLink !== 'string' || !rawLink.trim()) return fallback;
+  const trimmed = rawLink.trim();
+  if (trimmed.startsWith('/')) {
+    return `https://gamblepausemanagement.com${trimmed}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' && ALLOWED_LINK_ORIGINS.includes(parsed.origin.toLowerCase())) {
+      return parsed.toString();
+    }
+  } catch {
+    // Fall through to safe fallback
+  }
+  return fallback;
+}
 
 /**
  * Mask an email address for privacy in logs and UI responses (e.g. ay******@gmail.com)
@@ -188,14 +232,8 @@ export function createSmtpTransporter() {
  * POST /api/send-email
  */
 export default async function handler(req: any, res: any) {
-  // CORS Headers support
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-
-  // Handle browser preflight OPTIONS request
-  if (req.method === 'OPTIONS') {
-    return res.status(204).end();
+  if (applyApiHeaders(req, res, 'POST, OPTIONS')) {
+    return;
   }
 
   // 1. Method verification
@@ -241,10 +279,11 @@ export default async function handler(req: any, res: any) {
     });
   }
 
-  let decodedToken: any;
+  const adminAuth = getAdminAuthInstance();
+  const adminDb = getAdminFirestoreInstance();
+  let callerCtx: Awaited<ReturnType<typeof verifyCallerAccess>>;
   try {
-    const adminAuth = getAdminAuthInstance();
-    decodedToken = await adminAuth.verifyIdToken(idToken);
+    callerCtx = await verifyCallerAccess(idToken, adminAuth, adminDb);
   } catch (err: any) {
     const sanitizedAuthErr = sanitizeErrorMessage(err);
     console.warn('[Serverless Email API] Authentication token verification error:', sanitizedAuthErr);
@@ -256,8 +295,17 @@ export default async function handler(req: any, res: any) {
     });
   }
 
-  const callerUid = decodedToken.uid;
-  const callerEmail = (decodedToken.email || '').toLowerCase().trim();
+  if (!callerCtx.active) {
+    return res.status(403).json({
+      success: false,
+      stage: 'authorization',
+      error: 'Forbidden: Your account is deactivated or inactive.',
+      code: 'ACCOUNT_INACTIVE',
+    });
+  }
+
+  const callerUid = callerCtx.uid;
+  const callerEmail = callerCtx.email;
 
   const body = req.body || {};
   const {
@@ -283,17 +331,12 @@ export default async function handler(req: any, res: any) {
   // 4. Real SMTP Diagnostic Test Mode (Super Admin Restricted)
   // =========================================================================
   if (isTest === true || actionType === 'test') {
-    const isSuperAdmin =
-      SUPER_ADMIN_EMAILS.includes(callerEmail) ||
-      callerEmail.endsWith('@gamblepause.org') ||
-      decodedToken.role === 'Super Admin';
-
-    if (!isSuperAdmin) {
-      console.warn(`[Serverless Email API] Test rejected: Caller ${callerEmail || callerUid} is not authorized for SMTP testing.`);
+    if (!callerCtx.isSuperAdmin) {
+      console.warn(`[Serverless Email API] Test rejected: Caller ${maskEmail(callerEmail) || callerUid} is not authorized for SMTP testing.`);
       return res.status(403).json({
         success: false,
         stage: 'authorization',
-        error: 'Forbidden: SMTP transport verification is restricted to Super Admin accounts.',
+        error: 'Forbidden: SMTP transport verification is restricted to active Super Admin accounts.',
         code: 'FORBIDDEN',
       });
     }
@@ -411,7 +454,7 @@ GamblePause Technical Team`;
 </div>`;
 
     try {
-      console.log(`[Serverless Email API] Executing real test send to ${targetRecipient}...`);
+      console.log(`[Serverless Email API] Executing real test send to ${masked}...`);
       const info = await transporter.sendMail({
         from: `"GamblePause Initiative Africa" <${smtpConfig.user}>`,
         to: targetRecipient,
@@ -432,7 +475,7 @@ GamblePause Technical Team`;
       });
     } catch (sendErr: any) {
       const mapped = mapSmtpError(sendErr);
-      console.warn(`[Serverless Email API] Diagnostic SMTP sendMail notice to ${targetRecipient}:`, mapped.message);
+      console.warn(`[Serverless Email API] Diagnostic SMTP sendMail notice to ${masked}:`, mapped.message);
       return res.status(500).json({
         success: false,
         stage: mapped.stage,
@@ -457,8 +500,24 @@ GamblePause Technical Team`;
       return res.status(400).json({
         success: false,
         stage: 'payload_validation',
-        error: `Invalid recipient email address for assessment notification: "${targetEmail}".`,
+        error: 'Invalid recipient email address for assessment notification.',
         code: 'INVALID_RECIPIENT',
+      });
+    }
+
+    // Authorize caller: active Super Admin / Counsellor / Staff may email clients;
+    // authenticated Clients may only trigger their own welcome email
+    const isAuthorizedStaff =
+      callerCtx.isSuperAdmin ||
+      (callerCtx.active && ['Counsellor', 'Staff'].includes(callerCtx.role));
+
+    const isSelfWelcome = (actionType === 'welcome' || type === 'welcome') && Boolean(callerEmail) && targetEmail === callerEmail;
+    if (!isAuthorizedStaff && !isSelfWelcome) {
+      return res.status(403).json({
+        success: false,
+        stage: 'authorization',
+        error: 'Forbidden: Only authorized active staff may dispatch client assessment notification emails.',
+        code: 'FORBIDDEN',
       });
     }
 
@@ -482,7 +541,6 @@ GamblePause Technical Team`;
     }
 
     // Idempotency check if notificationId provided
-    const adminDb = getAdminFirestoreInstance();
     if (notificationId && adminDb) {
       try {
         const notifDoc = await adminDb.collection('notifications').doc(notificationId).get();
@@ -504,10 +562,13 @@ GamblePause Technical Team`;
       }
     }
 
-    const recipientDisplayName = clientName || 'Client';
+    const recipientDisplayName = String(clientName || 'Client').slice(0, 100);
     const clientFirstName = recipientDisplayName.split(' ')[0] || 'Friend';
-    const currentAssessmentName = assessmentName || 'Clinical Check-in';
-    const link = assessmentLink || 'https://gamblepause.org/?view=client-assessment';
+    const safeFirstNameHtml = escapeHtml(clientFirstName);
+    const currentAssessmentName = String(assessmentName || 'Clinical Check-in').slice(0, 120);
+    const safeAssessmentNameHtml = escapeHtml(currentAssessmentName);
+    const link = sanitizeAssessmentLink(assessmentLink);
+    const safeLinkHtml = escapeHtml(link);
     const subType = type || actionType;
 
     let emailSubject = `GamblePause: Your ${currentAssessmentName} is Ready`;
@@ -531,19 +592,19 @@ GamblePause Technical Team`;
     const emailHtml = `<div style="font-family: Arial, sans-serif; line-height: 1.6; color: #1f2937; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e5e7eb; border-radius: 10px;">
   <div style="border-bottom: 2px solid #dc2626; padding-bottom: 12px; margin-bottom: 20px;">
     <h2 style="color: #dc2626; margin: 0; font-size: 20px; font-weight: 800;">GAMBLE<span style="color: #1f2937;">PAUSE</span></h2>
-    <p style="color: #6b7280; font-size: 13px; margin: 4px 0 0 0;">${emailHeading}</p>
+    <p style="color: #6b7280; font-size: 13px; margin: 4px 0 0 0;">${escapeHtml(emailHeading)}</p>
   </div>
-  <p style="font-size: 15px;">Hello <strong>${clientFirstName}</strong>,</p>
+  <p style="font-size: 15px;">Hello <strong>${safeFirstNameHtml}</strong>,</p>
   <p style="font-size: 15px; color: #374151;">
-    ${subType === 'overdue' 
-      ? `Your scheduled assessment (<strong>${currentAssessmentName}</strong>) is currently past due. Checking in helps your counsellor tailor care without judgment.`
-      : `Your confidential check-in (<strong>${currentAssessmentName}</strong>) is available for you.`}
+    ${subType === 'overdue'
+      ? `Your scheduled assessment (<strong>${safeAssessmentNameHtml}</strong>) is currently past due. Checking in helps your counsellor tailor care without judgment.`
+      : `Your confidential check-in (<strong>${safeAssessmentNameHtml}</strong>) is available for you.`}
   </p>
   <div style="margin: 28px 0; text-align: center;">
-    <a href="${link}" style="display: inline-block; background-color: #dc2626; color: #ffffff; padding: 13px 28px; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 15px;">Complete Assessment Confidentially</a>
+    <a href="${safeLinkHtml}" style="display: inline-block; background-color: #dc2626; color: #ffffff; padding: 13px 28px; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 15px;">Complete Assessment Confidentially</a>
   </div>
   <p style="font-size: 12px; color: #6b7280; text-align: center;">
-    Direct link: <a href="${link}" style="color: #dc2626;">${link}</a>
+    Direct link: <a href="${safeLinkHtml}" style="color: #dc2626;">${safeLinkHtml}</a>
   </p>
   <div style="margin-top: 32px; font-size: 12px; color: #6b7280; border-top: 1px solid #f3f4f6; padding-top: 16px;">
     <strong>GamblePause Initiative Africa</strong><br>
@@ -552,8 +613,9 @@ GamblePause Technical Team`;
   </div>
 </div>`;
 
+    const maskedTarget = maskEmail(targetEmail);
     try {
-      console.log(`[Serverless Email API] Dispatching assessment notification to ${targetEmail}...`);
+      console.log(`[Serverless Email API] Dispatching assessment notification to ${maskedTarget}...`);
       const info = await transporter.sendMail({
         from: `"GamblePause Initiative Africa" <${smtpConfig.user}>`,
         to: targetEmail,
@@ -562,7 +624,7 @@ GamblePause Technical Team`;
         html: emailHtml,
       });
 
-      console.log(`[Serverless Email API] Assessment email accepted by SMTP for ${targetEmail}. MessageID: ${info.messageId}`);
+      console.log(`[Serverless Email API] Assessment email accepted by SMTP for ${maskedTarget}. MessageID: ${info.messageId}`);
 
       if (notificationId && adminDb) {
         try {
@@ -581,12 +643,12 @@ GamblePause Technical Team`;
         success: true,
         stage: 'dispatched',
         message: 'SMTP message accepted by SMTP transport',
-        recipient: maskEmail(targetEmail),
+        recipient: maskedTarget,
         messageId: info.messageId,
       });
     } catch (err: any) {
       const mapped = mapSmtpError(err);
-      console.error(`[Serverless Email API] Assessment email failed to ${targetEmail}:`, mapped.message);
+      console.error(`[Serverless Email API] Assessment email failed to ${maskedTarget}:`, mapped.message);
 
       if (notificationId && adminDb) {
         try {
@@ -622,7 +684,8 @@ GamblePause Technical Team`;
     });
   }
 
-  // Check 6a: Concurrency deduplication (ephemeral)
+  // Check 6a: Concurrency deduplication (bounded ephemeral map)
+  pruneInFlightMap();
   if (inFlightNotificationIds.has(notificationId)) {
     return res.status(200).json({
       success: true,
@@ -633,7 +696,6 @@ GamblePause Technical Team`;
   }
 
   // Check 6b: Firestore-backed email status verification (persistent across serverless instances)
-  const adminDb = getAdminFirestoreInstance();
   if (adminDb) {
     try {
       const notifRef = adminDb.collection('notifications').doc(notificationId);
@@ -641,7 +703,7 @@ GamblePause Technical Team`;
       if (notifSnap.exists) {
         const notifData = notifSnap.data();
         if (notifData && notifData.emailStatus === 'sent') {
-          inFlightNotificationIds.add(notificationId);
+          inFlightNotificationIds.set(notificationId, Date.now());
           return res.status(200).json({
             success: true,
             stage: 'idempotency',
@@ -657,17 +719,58 @@ GamblePause Technical Team`;
     }
   }
 
-  // 7. Authoritatively resolve the assigned counsellor details
-  let counsellorName = '';
-  let counsellorEmail = '';
-
-  const knownCounsellor = TRUSTED_COUNSELLOR_DIRECTORY[counsellorId];
-  if (knownCounsellor) {
-    counsellorName = knownCounsellor.name;
-    counsellorEmail = knownCounsellor.email;
+  // 6c. Authorize caller for counsellor assignment email dispatch:
+  // - Reassignments require active Super Admin privileges
+  // - Initial assignment notifications allow active Staff/Super Admin OR the newly registered client's own Firebase Auth UID
+  let clientDocData: Record<string, any> | null = null;
+  if (adminDb) {
+    try {
+      const clientSnap = await adminDb.collection('clients').doc(clientId).get();
+      if (clientSnap.exists) {
+        clientDocData = clientSnap.data() || null;
+      }
+    } catch (e) {
+      console.warn('[Serverless Email API] Client lookup notice:', e);
+    }
   }
 
-  if (!counsellorEmail && adminDb) {
+  const isReassignmentAction = actionType === 'reassignment' || actionType === 'reassignment_previous';
+  if (isReassignmentAction && !callerCtx.isSuperAdmin) {
+    return res.status(403).json({
+      success: false,
+      stage: 'authorization',
+      error: 'Forbidden: Reassignment notification dispatch is restricted to active Super Admins.',
+      code: 'FORBIDDEN',
+    });
+  }
+
+  const isSelfClientRegistration =
+    !isReassignmentAction &&
+    Boolean(clientDocData && clientDocData.authUid && clientDocData.authUid === callerUid);
+  const isAuthorizedDispatcher =
+    callerCtx.isSuperAdmin ||
+    (callerCtx.active && ['Counsellor', 'Staff'].includes(callerCtx.role)) ||
+    isSelfClientRegistration ||
+    (!adminDb && !isReassignmentAction);
+
+  if (!isAuthorizedDispatcher) {
+    return res.status(403).json({
+      success: false,
+      stage: 'authorization',
+      error: 'Forbidden: Caller is not authorized to dispatch counsellor assignment notifications for this client.',
+      code: 'FORBIDDEN',
+    });
+  }
+
+  // 7. Authoritatively resolve the counsellor primarily from Firestore `/staff` (UID or immutable staffId)
+  //    Never trust browser-supplied email addresses or display names.
+  let counsellorName = '';
+  let counsellorEmail = '';
+  let resolvedStaffId = '';
+  let resolvedStaffAuthUid = '';
+  let resolvedStaffActive = true;
+
+  if (adminDb) {
     try {
       const staffDoc = await adminDb.collection('staff').doc(counsellorId).get();
       if (staffDoc.exists) {
@@ -675,10 +778,40 @@ GamblePause Technical Team`;
         if (sData && sData.role === 'Counsellor' && sData.email) {
           counsellorName = sData.name || 'Counsellor';
           counsellorEmail = sData.email;
+          resolvedStaffId = staffDoc.id;
+          resolvedStaffAuthUid = String(sData.authUid || '');
+          resolvedStaffActive = isRecordActive(sData);
+        }
+      }
+      if (!counsellorEmail) {
+        const byAuthSnap = await adminDb
+          .collection('staff')
+          .where('authUid', '==', counsellorId)
+          .limit(1)
+          .get();
+        if (!byAuthSnap.empty) {
+          const sDoc = byAuthSnap.docs[0];
+          const sData = sDoc.data();
+          if (sData && sData.role === 'Counsellor' && sData.email) {
+            counsellorName = sData.name || 'Counsellor';
+            counsellorEmail = sData.email;
+            resolvedStaffId = sDoc.id;
+            resolvedStaffAuthUid = String(sData.authUid || '');
+            resolvedStaffActive = isRecordActive(sData);
+          }
         }
       }
     } catch (e) {
       console.warn('[Serverless Email API] Error querying Firestore staff collection:', e);
+    }
+  }
+
+  if (!counsellorEmail && !adminDb) {
+    const knownCounsellor = TRUSTED_COUNSELLOR_DIRECTORY[counsellorId];
+    if (knownCounsellor) {
+      counsellorName = knownCounsellor.name;
+      counsellorEmail = knownCounsellor.email;
+      resolvedStaffId = counsellorId;
     }
   }
 
@@ -691,23 +824,32 @@ GamblePause Technical Team`;
     });
   }
 
-  // 8. Confirm client assignment if Firestore is available and this is a new assignment to this counsellor
-  if (adminDb && actionType !== 'reassignment_previous') {
-    try {
-      const clientDoc = await adminDb.collection('clients').doc(clientId).get();
-      if (clientDoc.exists) {
-        const cData = clientDoc.data();
-        if (cData && cData.assignedCounsellorId && cData.assignedCounsellorId !== counsellorId) {
-          return res.status(400).json({
-            success: false,
-            stage: 'assignment_verification',
-            error: `Mismatched assignment: client ${clientId} is currently assigned to ${cData.assignedCounsellorId}, not ${counsellorId}.`,
-            code: 'ASSIGNMENT_MISMATCH',
-          });
-        }
-      }
-    } catch (e) {
-      console.warn('[Serverless Email API] Client verification notice:', e);
+  if (!resolvedStaffActive && actionType !== 'reassignment_previous') {
+    return res.status(400).json({
+      success: false,
+      stage: 'counsellor_resolution',
+      error: `Target counsellor "${counsellorId}" is not active and cannot receive new assignment emails.`,
+      code: 'COUNSELLOR_INACTIVE',
+    });
+  }
+
+  // 8. Confirm client assignment against verified UID / staff ID when Firestore is available
+  if (adminDb && clientDocData && actionType !== 'reassignment_previous') {
+    const assignedAuthUid = String(clientDocData.assignedCounsellorAuthUid || '').trim();
+    const assignedId = String(clientDocData.assignedCounsellorId || '').trim();
+    const candidateIds = new Set(
+      [counsellorId, resolvedStaffId, resolvedStaffAuthUid].filter(Boolean)
+    );
+    const matchesAssigned = assignedAuthUid
+      ? candidateIds.has(assignedAuthUid)
+      : !assignedId || candidateIds.has(assignedId);
+    if ((assignedAuthUid || assignedId) && !matchesAssigned) {
+      return res.status(400).json({
+        success: false,
+        stage: 'assignment_verification',
+        error: `Mismatched assignment: client ${clientId} is not currently assigned to ${counsellorId}.`,
+        code: 'ASSIGNMENT_MISMATCH',
+      });
     }
   }
 
@@ -731,10 +873,13 @@ GamblePause Technical Team`;
     });
   }
 
-  inFlightNotificationIds.add(notificationId);
+  inFlightNotificationIds.set(notificationId, Date.now());
+  pruneInFlightMap();
 
   // 10. Construct strictly privacy-minimal email content (NO diagnosis, scores, phone, notes, or history)
   const portalUrl = 'https://gamblepausemanagement.com/';
+  const safeCounsellorName = escapeHtml(counsellorName);
+  const safeClientId = escapeHtml(clientId);
   let emailSubject = 'New Client Assigned — GamblePause';
   let emailHeading = 'Counsellor Caseload Notification';
   let emailText = `Hello ${counsellorName},\n\nA new client (${clientId}) has been assigned to your caseload.\n\nPlease sign in to the GamblePause Counsellor Portal to view the client and review their clinical schedule:\n\n${portalUrl}\n\nWarm regards,\nGamblePause Initiative Africa`;
@@ -752,15 +897,15 @@ GamblePause Technical Team`;
   const emailHtml = `<div style="font-family: Arial, sans-serif; line-height: 1.6; color: #1f2937; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e5e7eb; border-radius: 8px;">
   <div style="border-bottom: 2px solid #dc2626; padding-bottom: 12px; margin-bottom: 20px;">
     <h2 style="color: #dc2626; margin: 0; font-size: 20px; font-weight: 700;">GamblePause Initiative Africa</h2>
-    <p style="color: #6b7280; font-size: 13px; margin: 4px 0 0 0;">${emailHeading}</p>
+    <p style="color: #6b7280; font-size: 13px; margin: 4px 0 0 0;">${escapeHtml(emailHeading)}</p>
   </div>
-  <p style="font-size: 15px;">Hello ${counsellorName},</p>
+  <p style="font-size: 15px;">Hello ${safeCounsellorName},</p>
   ${
     actionType === 'reassignment'
-      ? `<p style="font-size: 15px;">Client (<strong>${clientId}</strong>) has been reassigned to your caseload.</p>`
+      ? `<p style="font-size: 15px;">Client (<strong>${safeClientId}</strong>) has been reassigned to your caseload.</p>`
       : actionType === 'reassignment_previous'
-      ? `<p style="font-size: 15px;">Please be advised that client (<strong>${clientId}</strong>) has been transferred from your caseload to another counsellor.</p>`
-      : `<p style="font-size: 15px;">A new client (<strong>${clientId}</strong>) has been assigned to your caseload.</p>`
+      ? `<p style="font-size: 15px;">Please be advised that client (<strong>${safeClientId}</strong>) has been transferred from your caseload to another counsellor.</p>`
+      : `<p style="font-size: 15px;">A new client (<strong>${safeClientId}</strong>) has been assigned to your caseload.</p>`
   }
   <p style="font-size: 15px;">Please sign in to the GamblePause Counsellor Portal to view the client and review their clinical schedule.</p>
   <div style="margin: 28px 0;">
@@ -774,8 +919,9 @@ GamblePause Technical Team`;
 </div>`;
 
   // 11. Dispatch email via Nodemailer
+  const maskedCounsellor = maskEmail(counsellorEmail);
   try {
-    console.log(`[Serverless Email API] Dispatching email to ${counsellorEmail} for client ${clientId}...`);
+    console.log(`[Serverless Email API] Dispatching email to ${maskedCounsellor} for client ${clientId}...`);
     const info = await transporter.sendMail({
       from: `"GamblePause Initiative Africa" <${smtpConfig.user}>`,
       to: counsellorEmail,
@@ -784,7 +930,7 @@ GamblePause Technical Team`;
       html: emailHtml,
     });
 
-    console.log(`[Serverless Email API] Email accepted by SMTP server for ${counsellorEmail}. MessageID: ${info.messageId}`);
+    console.log(`[Serverless Email API] Email accepted by SMTP server for ${maskedCounsellor}. MessageID: ${info.messageId}`);
 
     // Update Firestore notification record
     if (adminDb) {
@@ -807,13 +953,13 @@ GamblePause Technical Team`;
       stage: 'dispatched',
       message: 'SMTP message accepted by SMTP transport',
       messageId: info.messageId,
-      recipient: maskEmail(counsellorEmail),
+      recipient: maskedCounsellor,
     });
   } catch (sendErr: any) {
     // Release in-flight flag so it can be retried legitimately
     inFlightNotificationIds.delete(notificationId);
     const mapped = mapSmtpError(sendErr);
-    console.error(`[Serverless Email API] SMTP send error to ${counsellorEmail}:`, mapped.message);
+    console.error(`[Serverless Email API] SMTP send error to ${maskedCounsellor}:`, mapped.message);
 
     if (adminDb) {
       try {

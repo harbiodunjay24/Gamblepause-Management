@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useDeferredValue } from 'react';
 import {
   Download,
   FileSpreadsheet,
@@ -13,6 +13,7 @@ import {
   Users,
   Search,
   AlertCircle,
+  AlertTriangle,
   FileText,
   Activity,
   Layers,
@@ -21,8 +22,10 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import { dataService, isHistoricalMigratedClient, isGenuineClient } from '../../services/dataService';
+import { matchesCounsellorIdentity } from '../../utils/roundRobinSelector';
 import { StaffUser, ClientStatus, Client } from '../../types';
 import { NIGERIAN_STATES } from '../../data/demoData';
+import { getClientDisplayCountry } from '../../data/countries';
 import {
   exportCompleteClientDataExcel,
   exportAssessment1Excel,
@@ -49,16 +52,27 @@ export const AnalyticsExport: React.FC<AnalyticsExportProps> = ({ currentUser })
   const [selectedState, setSelectedState] = useState<string>('all');
   const [selectedSingleClientId, setSelectedSingleClientId] = useState<string>('');
   const [clientSearchQuery, setClientSearchQuery] = useState<string>('');
+  const deferredSearchQuery = useDeferredValue(clientSearchQuery);
   const [exportedNotice, setExportedNotice] = useState<string | null>(null);
 
+  const [, setSyncTick] = useState(0);
+  useEffect(() => {
+    dataService.ensureSubmissionsLoaded();
+    dataService.ensureAssignmentsLoaded();
+    const unsub = dataService.subscribe(() => setSyncTick((t) => t + 1));
+    return unsub;
+  }, []);
+
   // Security check: Super User permission for master dataset export
+  const cleanEmail = (currentUser?.email || '').toLowerCase().trim();
   const isSuperUser = currentUser && (
     currentUser.role === 'Super Admin' ||
-    ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org'].includes(currentUser.email.toLowerCase())
+    ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org'].includes(cleanEmail)
   );
 
   // Raw data from dataService (filtered to genuine clients for strict consistency)
-  const allClients = useMemo(() => dataService.getClients().filter(isGenuineClient), [dataService.getClients()]);
+  const rawClients = dataService.getClients();
+  const allClients = useMemo(() => rawClients.filter(isGenuineClient), [rawClients]);
   const allSubmissions = dataService.getSubmissions();
   const allAssignments = dataService.getCounsellorAssignments();
   const allCaseNotes = dataService.getAllCaseNotes();
@@ -69,14 +83,15 @@ export const AnalyticsExport: React.FC<AnalyticsExportProps> = ({ currentUser })
   const availableCountries = useMemo(() => {
     const set = new Set<string>();
     allClients.forEach((c) => {
-      if (c.country && c.country !== 'Not specified') {
-        set.add(c.country);
+      const displayCountry = getClientDisplayCountry(c);
+      if (displayCountry && displayCountry !== 'Not specified') {
+        set.add(displayCountry);
       }
     });
-    set.add('Nigeria');
-    set.add('Ghana');
-    set.add('Other African Countries');
-    return Array.from(set).sort();
+    if (set.size === 0) {
+      set.add('Nigeria');
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [allClients]);
 
   // Extract available states for chosen country
@@ -85,7 +100,7 @@ export const AnalyticsExport: React.FC<AnalyticsExportProps> = ({ currentUser })
     const countryClients = selectedCountry === 'all'
       ? allClients
       : allClients.filter((c) => {
-          const cCountry = c.country || (NIGERIAN_STATES.includes(c.state) ? 'Nigeria' : 'Not specified');
+          const cCountry = getClientDisplayCountry(c);
           return cCountry.toLowerCase() === selectedCountry.toLowerCase();
         });
 
@@ -108,10 +123,23 @@ export const AnalyticsExport: React.FC<AnalyticsExportProps> = ({ currentUser })
 
   // Filter clients based on selected controls using strict AND logic
   const filteredClients = useMemo(() => {
+    const selectedStaff =
+      selectedCounsellorId !== 'all' && selectedCounsellorId !== 'unassigned'
+        ? staff.find((s) => s.id === selectedCounsellorId || (s.authUid && s.authUid === selectedCounsellorId))
+        : null;
+
     return allClients.filter((client) => {
       // Counsellor filter (AND logic)
-      if (selectedCounsellorId !== 'all') {
-        if (client.assignedCounsellorId !== selectedCounsellorId) {
+      if (selectedCounsellorId === 'unassigned') {
+        if (client.assignedCounsellorId) {
+          return false;
+        }
+      } else if (selectedCounsellorId !== 'all') {
+        const matchesSelected = selectedStaff
+          ? matchesCounsellorIdentity(client, selectedStaff)
+          : client.assignedCounsellorId === selectedCounsellorId ||
+            client.assignedCounsellorAuthUid === selectedCounsellorId;
+        if (!matchesSelected) {
           return false;
         }
       }
@@ -125,7 +153,7 @@ export const AnalyticsExport: React.FC<AnalyticsExportProps> = ({ currentUser })
 
       // Country filter (AND logic)
       if (selectedCountry !== 'all') {
-        const cCountry = client.country || (NIGERIAN_STATES.includes(client.state) ? 'Nigeria' : 'Not specified');
+        const cCountry = getClientDisplayCountry(client);
         if (cCountry.toLowerCase() !== selectedCountry.toLowerCase()) {
           return false;
         }
@@ -156,11 +184,11 @@ export const AnalyticsExport: React.FC<AnalyticsExportProps> = ({ currentUser })
       }
 
       // Text search filter (AND logic)
-      if (clientSearchQuery.trim()) {
-        const q = clientSearchQuery.toLowerCase();
-        const matchesId = client.id.toLowerCase().includes(q);
-        const matchesName = `${client.firstName} ${client.lastName}`.toLowerCase().includes(q);
-        const matchesPhone = client.phone?.includes(q);
+      if (deferredSearchQuery.trim()) {
+        const q = deferredSearchQuery.toLowerCase();
+        const matchesId = (client.id || '').toLowerCase().includes(q);
+        const matchesName = `${client.firstName || ''} ${client.lastName || ''}`.toLowerCase().includes(q);
+        const matchesPhone = (client.phone || '').includes(q);
         const matchesLocation =
           (client.location && client.location.toLowerCase().includes(q)) ||
           (client.state && client.state.toLowerCase().includes(q)) ||
@@ -172,12 +200,13 @@ export const AnalyticsExport: React.FC<AnalyticsExportProps> = ({ currentUser })
     });
   }, [
     allClients,
+    staff,
     selectedCounsellorId,
     selectedStatus,
     selectedCountry,
     selectedState,
     dateRange,
-    clientSearchQuery,
+    deferredSearchQuery,
   ]);
 
   const metrics = useMemo(() => {
@@ -189,99 +218,137 @@ export const AnalyticsExport: React.FC<AnalyticsExportProps> = ({ currentUser })
   const filteredAssignments = allAssignments.filter((a) => filteredClientIds.has(a.clientId));
   const filteredCaseNotes = allCaseNotes.filter((n) => filteredClientIds.has(n.clientId));
 
+  const [exportError, setExportError] = useState<string | null>(null);
+
   const showSuccessNotice = (msg: string) => {
+    setExportError(null);
     setExportedNotice(msg);
     setTimeout(() => setExportedNotice(null), 5000);
   };
 
+  const showErrorNotice = (msg: string) => {
+    setExportedNotice(null);
+    setExportError(msg);
+    setTimeout(() => setExportError(null), 6000);
+  };
+
   // 1. Export Complete Client Assessment Data (12 Sheets)
-  const handleExportCompleteData = () => {
+  const handleExportCompleteData = async () => {
     if (!isSuperUser) {
-      alert('Access Restricted: Master export with unredacted personal identifiers is strictly reserved for Super Users.');
+      showErrorNotice('Access Restricted: Master export with unredacted personal identifiers is strictly reserved for Super Users.');
       return;
     }
 
-    exportCompleteClientDataExcel(
+    await Promise.all([
+      dataService.ensureSubmissionsLoaded(),
+      dataService.ensureAssignmentsLoaded(),
+      dataService.ensureAllCaseNotesLoaded(),
+    ]);
+
+    const latestSubs = dataService.getSubmissions().filter((s) => filteredClientIds.has(s.clientId));
+    const latestAsgns = dataService.getCounsellorAssignments().filter((a) => filteredClientIds.has(a.clientId));
+    const latestNotes = dataService.getAllCaseNotes().filter((n) => filteredClientIds.has(n.clientId));
+
+    await exportCompleteClientDataExcel(
       filteredClients,
-      filteredSubmissions,
-      filteredAssignments,
-      filteredCaseNotes
+      latestSubs,
+      latestAsgns,
+      latestNotes
     );
 
     dataService.logAudit(
       'EXPORT_COMPLETE_DATA',
       'System',
       'all',
-      `Super User ${currentUser.name} exported Complete Client Data Excel workbook (${filteredClients.length} clients, ${filteredSubmissions.length} submissions).`
+      `Super User ${currentUser.name} exported Complete Client Data Excel workbook (${filteredClients.length} clients, ${latestSubs.length} submissions).`
     );
 
     showSuccessNotice(
-      `Master workbook generated: 12 clinical sheets exported (${filteredClients.length} clients, ${filteredSubmissions.length} submissions).`
+      `Master workbook generated: 12 clinical sheets exported (${filteredClients.length} clients, ${latestSubs.length} submissions).`
     );
   };
 
   // 2. Individual Assessment Exports
-  const handleExportAssessment1 = () => {
-    exportAssessment1Excel(filteredSubmissions, filteredClients);
+  const getLatestFilteredSubmissions = async () => {
+    await dataService.ensureSubmissionsLoaded();
+    return dataService.getSubmissions().filter((s) => filteredClientIds.has(s.clientId));
+  };
+
+  const handleExportAssessment1 = async () => {
+    const subs = await getLatestFilteredSubmissions();
+    await exportAssessment1Excel(subs, filteredClients);
     dataService.logAudit('EXPORT_ASSESSMENT_DATA', 'Assessment', 'assessment-1', `Exported Assessment 1 responses (.xlsx)`);
     showSuccessNotice('Assessment 1 (Intake & Biodata) Excel file downloaded successfully.');
   };
 
-  const handleExportDiagnosticScreen = () => {
-    exportDiagnosticScreenExcel(filteredSubmissions, filteredClients);
+  const handleExportDiagnosticScreen = async () => {
+    const subs = await getLatestFilteredSubmissions();
+    await exportDiagnosticScreenExcel(subs, filteredClients);
     dataService.logAudit('EXPORT_ASSESSMENT_DATA', 'Assessment', 'diagnostic-screen', `Exported Diagnostic Screen responses (.xlsx)`);
     showSuccessNotice('Diagnostic Screen (19-Item Evaluation) Excel file downloaded successfully.');
   };
 
-  const handleExportGPDS = () => {
-    exportGPDSExcel(filteredSubmissions, filteredClients);
+  const handleExportGPDS = async () => {
+    const subs = await getLatestFilteredSubmissions();
+    await exportGPDSExcel(subs, filteredClients);
     dataService.logAudit('EXPORT_ASSESSMENT_DATA', 'Assessment', 'gpds', `Exported GPDS responses (.xlsx)`);
     showSuccessNotice('GPDS (Problem Severity Scale) Excel file downloaded successfully.');
   };
 
-  const handleExportAssessment2 = () => {
-    exportAssessment2Excel(filteredSubmissions, filteredClients);
+  const handleExportAssessment2 = async () => {
+    const subs = await getLatestFilteredSubmissions();
+    await exportAssessment2Excel(subs, filteredClients);
     dataService.logAudit('EXPORT_ASSESSMENT_DATA', 'Assessment', 'assessment-2', `Exported Assessment 2.0 responses (.xlsx)`);
     showSuccessNotice('Assessment 2.0 (Consequences & Action Plan) Excel file downloaded successfully.');
   };
 
-  const handleExportAssessment3 = () => {
-    exportAssessment3Excel(filteredSubmissions, filteredClients);
+  const handleExportAssessment3 = async () => {
+    const subs = await getLatestFilteredSubmissions();
+    await exportAssessment3Excel(subs, filteredClients);
     dataService.logAudit('EXPORT_ASSESSMENT_DATA', 'Assessment', 'assessment-3', `Exported Assessment 3.0 responses (.xlsx)`);
     showSuccessNotice('Assessment 3.0 (Cognitive Restructuring) Excel file downloaded successfully.');
   };
 
-  const handleExportAssessment4 = () => {
-    exportAssessment4Excel(filteredSubmissions, filteredClients);
+  const handleExportAssessment4 = async () => {
+    const subs = await getLatestFilteredSubmissions();
+    await exportAssessment4Excel(subs, filteredClients);
     dataService.logAudit('EXPORT_ASSESSMENT_DATA', 'Assessment', 'assessment-4', `Exported Assessment 4.0 responses (.xlsx)`);
     showSuccessNotice('Assessment 4.0 (Urge Management) Excel file downloaded successfully.');
   };
 
-  const handleExportAssessment5 = () => {
-    exportAssessment5Excel(filteredSubmissions, filteredClients);
+  const handleExportAssessment5 = async () => {
+    const subs = await getLatestFilteredSubmissions();
+    await exportAssessment5Excel(subs, filteredClients);
     dataService.logAudit('EXPORT_ASSESSMENT_DATA', 'Assessment', 'assessment-5', `Exported Assessment 5.0 responses (.xlsx)`);
     showSuccessNotice('Assessment 5.0 (Relapse Prevention & Goals) Excel file downloaded successfully.');
   };
 
-  const handleExportFeedback = () => {
-    exportFeedbackExcel(filteredSubmissions, filteredClients);
+  const handleExportFeedback = async () => {
+    const subs = await getLatestFilteredSubmissions();
+    await exportFeedbackExcel(subs, filteredClients);
     dataService.logAudit('EXPORT_ASSESSMENT_DATA', 'Assessment', 'feedback', `Exported Feedback responses (.xlsx)`);
     showSuccessNotice('Client Service Feedback Excel file downloaded successfully.');
   };
 
   // 3. Export Single Client Case File
-  const handleExportSingleClient = () => {
+  const handleExportSingleClient = async () => {
     if (!selectedSingleClientId) {
-      alert('Please select a client from the dropdown first.');
+      showErrorNotice('Please select a client from the dropdown before exporting a single case file.');
       return;
     }
     const client = allClients.find((c) => c.id === selectedSingleClientId);
     if (!client) {
-      alert('Selected client not found.');
+      showErrorNotice('Selected client record could not be found.');
       return;
     }
 
-    exportSingleClientExcel(client, allSubmissions, allAssignments, allCaseNotes);
+    await dataService.fetchClientDetailBundle(client.id);
+    await exportSingleClientExcel(
+      client,
+      dataService.getSubmissions(),
+      dataService.getCounsellorAssignments(),
+      dataService.getAllCaseNotes()
+    );
 
     dataService.logAudit(
       'EXPORT_SINGLE_CLIENT',
@@ -352,6 +419,21 @@ export const AnalyticsExport: React.FC<AnalyticsExportProps> = ({ currentUser })
         </div>
       )}
 
+      {exportError && (
+        <div className="p-4 bg-red-50 border border-red-300 text-red-900 rounded-2xl text-xs flex items-center justify-between gap-3 shadow-sm">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-red-600 shrink-0" />
+            <span className="font-bold">{exportError}</span>
+          </div>
+          <button
+            onClick={() => setExportError(null)}
+            className="text-red-700 hover:text-red-950 p-1 text-sm font-bold"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
       {/* FILTER CONTROLS BAR */}
       <div className="bg-white rounded-2xl p-5 border border-gray-200 shadow-sm space-y-3">
         <div className="flex items-center justify-between pb-2 border-b border-gray-100">
@@ -360,7 +442,11 @@ export const AnalyticsExport: React.FC<AnalyticsExportProps> = ({ currentUser })
             <span>Dataset Scope & Export Filters</span>
           </div>
           <span className="text-xs font-bold text-gray-500">
-            Matching: <span className="text-red-600 font-extrabold">{filteredClients.length}</span> / {allClients.length} clients ({filteredSubmissions.length} assessments)
+            Matching: <span className="text-red-600 font-extrabold">{filteredClients.length}</span> / {allClients.length} clients (
+            {dataService.getSubmissionsStatus() === 'loading'
+              ? 'syncing assessments...'
+              : `${filteredSubmissions.length} assessments`}
+            )
           </span>
         </div>
 
@@ -426,6 +512,7 @@ export const AnalyticsExport: React.FC<AnalyticsExportProps> = ({ currentUser })
               className="w-full p-2.5 rounded-xl border border-gray-200 bg-gray-50 font-medium focus:outline-none focus:ring-2 focus:ring-red-500 cursor-pointer"
             >
               <option value="all">All Counsellors ({counsellors.length})</option>
+              <option value="unassigned">Unassigned Clients</option>
               {counsellors.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}

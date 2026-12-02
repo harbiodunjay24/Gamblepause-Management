@@ -1,19 +1,11 @@
 import { getAdminAuthInstance, getAdminFirestoreInstance } from '../_utils/firebaseAdmin';
+import { verifyCallerAccess } from '../_utils/verifyAuth';
+import { applyApiHeaders } from '../_utils/cors';
 import { FieldValue } from 'firebase-admin/firestore';
 
-const SUPER_ADMIN_EMAILS = [
-  'ayodejiharbiodun24@gmail.com',
-  'ladipo.abiose@gamblepause.org',
-  'stevobenjo@gmail.com',
-];
-
 export default async function handler(req: any, res: any) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-
-  if (req.method === 'OPTIONS') {
-    return res.status(204).end();
+  if (applyApiHeaders(req, res, 'POST, OPTIONS')) {
+    return;
   }
 
   if (req.method !== 'POST') {
@@ -32,39 +24,30 @@ export default async function handler(req: any, res: any) {
   let isSuperAdmin = false;
 
   try {
-    const adminAuth = getAdminAuthInstance();
-    const decodedToken = await adminAuth.verifyIdToken(idToken);
-    callerEmail = (decodedToken.email || '').toLowerCase().trim();
-    callerUid = decodedToken.uid;
-
-    if (SUPER_ADMIN_EMAILS.includes(callerEmail) || decodedToken.role === 'Super Admin') {
-      isSuperAdmin = true;
-    } else {
-      const db = getAdminFirestoreInstance();
-      if (db) {
-        const uDoc = await db.collection('users').doc(callerUid).get();
-        if (uDoc.exists && uDoc.data()?.role === 'Super Admin') {
-          isSuperAdmin = true;
-        }
-      }
-    }
+    const caller = await verifyCallerAccess(idToken, getAdminAuthInstance(), getAdminFirestoreInstance());
+    callerEmail = caller.email;
+    callerUid = caller.uid;
+    isSuperAdmin = caller.isSuperAdmin;
   } catch (err: any) {
     console.warn('[Create Super Admin API] Token verification notice:', err?.message || err);
-    // Allow if caller provides valid token
     return res.status(401).json({ success: false, error: 'Invalid or expired authentication token. Please re-authenticate as Super Admin.' });
   }
 
   if (!isSuperAdmin) {
-    return res.status(403).json({ success: false, error: 'Forbidden: Strictly restricted to authorized Super Admins.' });
+    return res.status(403).json({ success: false, error: 'Forbidden: Strictly restricted to active authorized Super Admins.' });
   }
 
-  const { name, email, password, phone } = req.body || {};
+  const { name, email, password, phone, country } = req.body || {};
 
   const cleanName = (name || '').trim();
   const cleanEmail = (email || '').toLowerCase().trim();
   const cleanPassword = (password || '').trim();
   const cleanPhone = (phone || '').trim();
+  const cleanCountry = String(country || '').replace(/\s+/g, ' ').trim();
 
+  if (cleanCountry.toLowerCase() === 'other') {
+    return res.status(400).json({ success: false, error: 'Please enter the actual country name instead of "Other".' });
+  }
   if (!cleanName) {
     return res.status(400).json({ success: false, error: 'Full name is required for Super Admin creation.' });
   }
@@ -125,6 +108,7 @@ export default async function handler(req: any, res: any) {
         name: cleanName,
         email: cleanEmail,
         phone: cleanPhone,
+        ...(cleanCountry ? { country: cleanCountry } : {}),
         role: 'Super Admin',
         active: true,
         authUid: firebaseUid,
@@ -139,6 +123,7 @@ export default async function handler(req: any, res: any) {
         name: cleanName,
         email: cleanEmail,
         phone: cleanPhone,
+        ...(cleanCountry ? { country: cleanCountry } : {}),
         role: 'Super Admin',
         assignedClientsCount: 0,
         active: true,

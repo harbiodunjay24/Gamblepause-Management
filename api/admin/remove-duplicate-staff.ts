@@ -1,64 +1,40 @@
 import { getAdminAuthInstance, getAdminFirestoreInstance } from '../_utils/firebaseAdmin';
-
-const SUPER_ADMIN_EMAILS = [
-  'ayodejiharbiodun24@gmail.com',
-  'ladipo.abiose@gamblepause.org',
-  'stevobenjo@gmail.com',
-];
+import { verifyCallerAccess } from '../_utils/verifyAuth';
+import { applyApiHeaders } from '../_utils/cors';
 
 export default async function handler(req: any, res: any) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-
-  if (req.method === 'OPTIONS') {
-    return res.status(204).end();
+  if (applyApiHeaders(req, res, 'POST, OPTIONS')) {
+    return;
   }
 
   if (req.method !== 'POST') {
     return res.status(405).json({ success: false, error: 'Method not allowed' });
   }
 
-  // 1. Verify caller authorization
+  // Strictly require verified Firebase ID token from caller
   const authHeader = req.headers.authorization || '';
-  let callerEmail = '';
-  let callerUid = '';
-  let isSuperAdmin = false;
-
-  if (authHeader.startsWith('Bearer ')) {
-    const idToken = authHeader.replace('Bearer ', '').trim();
-    try {
-      const adminAuth = getAdminAuthInstance();
-      const decodedToken = await adminAuth.verifyIdToken(idToken);
-      callerEmail = (decodedToken.email || '').toLowerCase().trim();
-      callerUid = decodedToken.uid;
-
-      if (SUPER_ADMIN_EMAILS.includes(callerEmail) || decodedToken.role === 'Super Admin') {
-        isSuperAdmin = true;
-      } else {
-        const db = getAdminFirestoreInstance();
-        if (db) {
-          const uDoc = await db.collection('users').doc(callerUid).get();
-          if (uDoc.exists && uDoc.data()?.role === 'Super Admin') {
-            isSuperAdmin = true;
-          }
-        }
-      }
-    } catch (tokenErr: any) {
-      console.warn('[Remove Duplicate Staff API] Token verification failed:', tokenErr?.message || tokenErr);
-    }
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ success: false, error: 'Unauthorized: Missing Bearer token' });
   }
 
-  // Fallback for internal direct calls if caller passes valid super admin payload with secret or headers
-  const { duplicateStaffId, canonicalStaffId, confirmationCode, adminEmail } = req.body || {};
-  if (!isSuperAdmin && adminEmail && SUPER_ADMIN_EMAILS.includes(adminEmail.toLowerCase().trim())) {
-    isSuperAdmin = true;
-    callerEmail = adminEmail.toLowerCase().trim();
+  const idToken = authHeader.replace('Bearer ', '').trim();
+  let callerEmail = '';
+  let isSuperAdmin = false;
+
+  try {
+    const caller = await verifyCallerAccess(idToken, getAdminAuthInstance(), getAdminFirestoreInstance());
+    callerEmail = caller.email;
+    isSuperAdmin = caller.isSuperAdmin;
+  } catch (tokenErr: any) {
+    console.warn('[Remove Duplicate Staff API] Token verification failed:', tokenErr?.message || tokenErr);
+    return res.status(401).json({ success: false, error: 'Invalid or expired authentication token.' });
   }
 
   if (!isSuperAdmin) {
-    return res.status(403).json({ success: false, error: 'Forbidden: Super Admin privileges required.' });
+    return res.status(403).json({ success: false, error: 'Forbidden: Active Super Admin privileges required.' });
   }
+
+  const { duplicateStaffId, canonicalStaffId } = req.body || {};
 
   if (!duplicateStaffId || !canonicalStaffId) {
     return res.status(400).json({ success: false, error: 'Both duplicateStaffId and canonicalStaffId are required.' });
@@ -103,11 +79,12 @@ export default async function handler(req: any, res: any) {
 
   if (db) {
     try {
-      // 1. Clients assigned to duplicate -> reassign to canonical
+      // 1. Clients assigned to duplicate -> reassign to canonical (preserving canonical authUid linkage)
       const clientsSnap = await db.collection('clients').where('assignedCounsellorId', '==', duplicateStaffId).get();
       for (const cDoc of clientsSnap.docs) {
         await cDoc.ref.update({
           assignedCounsellorId: canonicalStaffId,
+          ...(canonicalAuthUid ? { assignedCounsellorAuthUid: canonicalAuthUid } : {}),
           assignedCounsellorName: canonicalStaffData?.name || 'Canonical Counsellor',
           assignedCounsellorPhone: canonicalStaffData?.phone || '',
           assignedCounsellorWhatsApp: canonicalStaffData?.whatsappNumber || '',
@@ -119,7 +96,7 @@ export default async function handler(req: any, res: any) {
       const notesSnap = await db.collection('caseNotes').where('authorId', '==', duplicateStaffId).get();
       for (const nDoc of notesSnap.docs) {
         await nDoc.ref.update({
-          authorId: canonicalStaffId,
+          authorId: canonicalAuthUid || canonicalStaffId,
           authorName: canonicalStaffData?.name || nDoc.data()?.authorName,
         });
         notesReconciled++;
@@ -130,7 +107,8 @@ export default async function handler(req: any, res: any) {
       for (const notifDoc of notifsSnap.docs) {
         await notifDoc.ref.update({
           counsellorId: canonicalStaffId,
-          recipientUserId: canonicalStaffData?.authUid || canonicalStaffId,
+          ...(canonicalAuthUid ? { counsellorAuthUid: canonicalAuthUid } : {}),
+          recipientUserId: canonicalAuthUid || canonicalStaffId,
         });
         notifsReconciled++;
       }
@@ -150,10 +128,8 @@ export default async function handler(req: any, res: any) {
       if (duplicateAuthUid && duplicateAuthUid !== canonicalAuthUid && duplicateAuthUid !== duplicateStaffId) {
         try {
           const adminAuth = getAdminAuthInstance();
-          // Check if auth user exists
           const fbUser = await adminAuth.getUser(duplicateAuthUid).catch(() => null);
           if (fbUser && fbUser.email === duplicateStaffData?.email) {
-            // Delete redundant auth user only if email matches duplicate
             await adminAuth.deleteUser(duplicateAuthUid);
             console.log(`[Remove Duplicate Staff API] Removed redundant Auth user ${duplicateAuthUid}`);
           }

@@ -161,6 +161,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
+        manifestFilename: 'manifest.json',
         includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'icon.svg', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
@@ -204,7 +205,12 @@ export default defineConfig(() => {
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
+            {
+              urlPattern: /^\/api\/.*/i,
+              handler: 'NetworkOnly',
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -233,37 +239,6 @@ export default defineConfig(() => {
                 },
               },
             },
-            {
-              // Cache assessment forms and clinical workflows for offline access by counsellors & clients
-              urlPattern: /\/api\/(forms|workflows).*/i,
-              handler: 'StaleWhileRevalidate',
-              options: {
-                cacheName: 'gamblepause-forms-cache',
-                expiration: {
-                  maxEntries: 50,
-                  maxAgeSeconds: 60 * 60 * 24 * 30, // 30 days
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-            {
-              // Dynamic client and case data cache with network-first priority
-              urlPattern: /\/api\/(clients|staff|submissions|case-notes).*/i,
-              handler: 'NetworkFirst',
-              options: {
-                cacheName: 'gamblepause-data-cache',
-                networkTimeoutSeconds: 4,
-                expiration: {
-                  maxEntries: 100,
-                  maxAgeSeconds: 60 * 60 * 24 * 7, // 7 days
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
           ],
         },
         devOptions: {
@@ -276,9 +251,44 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'firebase-auth',
+                test: /node_modules[\\/](firebase[\\/]auth|@firebase[\\/]auth)/,
+                priority: 30,
+              },
+              {
+                name: 'firebase-firestore',
+                test: /node_modules[\\/](firebase[\\/]firestore|@firebase[\\/]firestore)/,
+                priority: 25,
+              },
+              {
+                name: 'firebase-core',
+                test: /node_modules[\\/](firebase|@firebase)/,
+                priority: 20,
+              },
+              {
+                name: 'vendor-react',
+                test: /node_modules[\\/](react|react-dom|scheduler)/,
+                priority: 15,
+              },
+              {
+                name: 'vendor-icons',
+                test: /node_modules[\\/]lucide-react/,
+                priority: 10,
+              },
+            ],
+          },
+        },
+      },
+    },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modifyâfile watching is disabled to prevent flickering during agent edits.
+      // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},

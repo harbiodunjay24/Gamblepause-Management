@@ -28,9 +28,11 @@ import {
 } from 'lucide-react';
 import { Client, ClientStatus, StaffUser, AssessmentSubmission, CaseNote, CounsellorAssignmentHistory } from '../../types';
 import { dataService } from '../../services/dataService';
+import { isStaffCounsellorEligible, matchesCounsellorIdentity } from '../../utils/roundRobinSelector';
 import { NotificationService } from '../../services/notificationService';
 import { exportSingleClientExcel } from '../../services/exportService';
 import { normalizeWhatsAppNumber, createWhatsAppDirectUrl, generateWhatsAppMessage } from '../../services/whatsappService';
+import { getClientDisplayCountry } from '../../data/countries';
 
 interface ClientProfileProps {
   client: Client;
@@ -50,6 +52,8 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
   const [newNoteContent, setNewNoteContent] = useState('');
   const [newNoteFollowUp, setNewNoteFollowUp] = useState('');
   const [newNoteTag, setNewNoteTag] = useState('Check-in');
+  const [noteError, setNoteError] = useState<string | null>(null);
+  const [isSavingNote, setIsSavingNote] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [selectedSubmission, setSelectedSubmission] = useState<AssessmentSubmission | null>(null);
 
@@ -59,23 +63,42 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
   const [reassignmentReason, setReassignmentReason] = useState('');
   const [reassignmentError, setReassignmentError] = useState<string | null>(null);
   const [reassignmentSuccess, setReassignmentSuccess] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Super User verification
   const isSuperUser = currentUser && (
     currentUser.role === 'Super Admin' ||
-    ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org'].includes(currentUser.email.toLowerCase())
+    ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org'].includes((currentUser.email || '').toLowerCase())
   );
 
-  // Synchronize client state with dataService
+  const [isLoadingDetails, setIsLoadingDetails] = useState(false);
+
+  // Synchronize client state & fetch scoped assessmentResponses/caseNotes/assignmentHistory from Firestore
   useEffect(() => {
     const updated = dataService.getClientById(initialClient.id);
     if (updated) {
       setClient(updated);
     }
+    let active = true;
+    setIsLoadingDetails(true);
+    dataService.fetchClientDetailBundle(initialClient.id).finally(() => {
+      if (active) setIsLoadingDetails(false);
+    });
+    return () => {
+      active = false;
+    };
   }, [initialClient.id]);
 
   useEffect(() => {
+    if (selectedTab === 'notifications') {
+      dataService.ensureNotificationsLoaded();
+    }
+  }, [selectedTab]);
+
+  const [, setSyncTick] = useState(0);
+  useEffect(() => {
     const unsub = dataService.subscribe(() => {
+      setSyncTick((t) => t + 1);
       const updated = dataService.getClientById(initialClient.id);
       if (updated) {
         setClient(updated);
@@ -85,7 +108,7 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
   }, [initialClient.id]);
 
   const staff = dataService.getStaff();
-  const counsellors = staff.filter((s) => s.role === 'Counsellor' && s.active !== false);
+  const counsellors = staff.filter((s) => isStaffCounsellorEligible(s));
   const workflows = dataService.getWorkflows();
   const submissions = dataService.getSubmissionsByClientId(client.id);
   const caseNotes = dataService.getCaseNotes(client.id);
@@ -94,15 +117,20 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
 
   // Status update
   const handleStatusChange = async (newStatus: ClientStatus) => {
+    setActionError(null);
     const res = await dataService.updateClientStatus(client.id, newStatus, `Manual status update by ${currentUser.name}`);
     if (!res.success) {
-      alert(`Error updating client status: ${res.error}`);
+      setActionError(`Error updating client status: ${res.error || 'Unable to update status.'}`);
+    } else {
+      setReassignmentSuccess(`Client status updated to ${newStatus}.`);
+      setTimeout(() => setReassignmentSuccess(null), 4000);
     }
   };
 
   // Open Reassignment Modal
   const handleOpenChangeCounsellorModal = () => {
-    setSelectedNewCounsellorId(client.assignedCounsellorId || '');
+    const matchedCurrent = counsellors.find((c) => matchesCounsellorIdentity(client, c));
+    setSelectedNewCounsellorId(matchedCurrent?.id || client.assignedCounsellorId || '');
     setReassignmentReason('');
     setReassignmentError(null);
     setIsChangeCounsellorOpen(true);
@@ -114,7 +142,11 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
       setReassignmentError('Please select a new counsellor from the list.');
       return;
     }
-    if (selectedNewCounsellorId === client.assignedCounsellorId) {
+    const targetCounsellor = counsellors.find((c) => c.id === selectedNewCounsellorId);
+    if (
+      selectedNewCounsellorId === client.assignedCounsellorId ||
+      (targetCounsellor && matchesCounsellorIdentity(client, targetCounsellor))
+    ) {
       setReassignmentError('Client is already assigned to this counsellor. Please select a different counsellor.');
       return;
     }
@@ -141,19 +173,27 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
   };
 
   // Add Case Note
-  const handleAddNote = (e: React.FormEvent) => {
+  const handleAddNote = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newNoteContent.trim()) return;
+    if (!newNoteContent.trim() || isSavingNote) return;
 
-    dataService.addCaseNote(
-      client.id,
-      newNoteContent.trim(),
-      newNoteFollowUp ? newNoteFollowUp : undefined,
-      [newNoteTag]
-    );
-
-    setNewNoteContent('');
-    setNewNoteFollowUp('');
+    setNoteError(null);
+    setIsSavingNote(true);
+    try {
+      await dataService.addCaseNote(
+        client.id,
+        newNoteContent.trim(),
+        newNoteFollowUp ? newNoteFollowUp : undefined,
+        [newNoteTag]
+      );
+      setNewNoteContent('');
+      setNewNoteFollowUp('');
+    } catch (err: any) {
+      setReassignmentSuccess(null);
+      setNoteError(err?.message || 'Failed to save clinical case note to Firestore. Please retry.');
+    } finally {
+      setIsSavingNote(false);
+    }
   };
 
   // Copy personal assessment link
@@ -166,18 +206,20 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
 
   // Manual Trigger Reminder
   const handleSendReminderNow = () => {
+    setActionError(null);
     const form = dataService.getFormById(client.nextAssessmentId || '');
     if (form) {
       NotificationService.sendAssessmentReminder(client, form, client.status === 'Overdue' ? 'overdue' : 'ready');
-      alert(`Automated reminder notification queued and sent to ${client.firstName}'s email and phone!`);
+      setReassignmentSuccess(`Automated reminder notification queued for ${client.firstName}'s email and phone.`);
+      setTimeout(() => setReassignmentSuccess(null), 4500);
     } else {
-      alert('Client has completed all assessments.');
+      setActionError('This client has already completed all scheduled assessments.');
     }
   };
 
   // Export Single Client Excel Workbook
-  const handleExportClientExcel = () => {
-    exportSingleClientExcel(client, submissions, assignmentHistory, caseNotes);
+  const handleExportClientExcel = async () => {
+    await exportSingleClientExcel(client, submissions, assignmentHistory, caseNotes);
   };
 
   // Calculate days engaged
@@ -193,7 +235,7 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Toast notification for successful counsellor reassignment */}
+      {/* Toast notification for successful counsellor reassignment or clinical action */}
       {reassignmentSuccess && (
         <div className="p-4 bg-emerald-50 border border-emerald-300 text-emerald-900 rounded-2xl flex items-center justify-between gap-3 shadow-md animate-fade-in">
           <div className="flex items-center gap-2.5">
@@ -203,6 +245,21 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
           <button
             onClick={() => setReassignmentSuccess(null)}
             className="text-emerald-700 hover:text-emerald-950 p-1 text-sm font-bold"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="p-4 bg-red-50 border border-red-300 text-red-900 rounded-2xl flex items-center justify-between gap-3 shadow-sm">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-red-600 shrink-0" />
+            <span className="text-xs font-bold">{actionError}</span>
+          </div>
+          <button
+            onClick={() => setActionError(null)}
+            className="text-red-700 hover:text-red-950 p-1 text-sm font-bold"
           >
             ×
           </button>
@@ -292,11 +349,21 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
                 <span className="flex items-center gap-1">
                   <MapPin className="w-3 h-3 text-red-500" />
                   {client.location ? `${client.location}, ` : ''}{client.state}
-                  {client.country && client.country !== 'Nigeria' && (
-                    <span className="font-bold text-amber-800 bg-amber-50 px-1.5 py-0.2 rounded border border-amber-200 ml-1 text-[11px]">
-                      {client.country}
-                    </span>
-                  )}
+                  {(() => {
+                    const displayCountry = getClientDisplayCountry(client);
+                    if (displayCountry === 'Not specified') return null;
+                    return (
+                      <span
+                        className={`font-bold px-1.5 py-0.2 rounded border ml-1 text-[11px] ${
+                          displayCountry === 'Nigeria'
+                            ? 'text-gray-700 bg-gray-100 border-gray-200'
+                            : 'text-amber-800 bg-amber-50 border-amber-200'
+                        }`}
+                      >
+                        {displayCountry}
+                      </span>
+                    );
+                  })()}
                 </span>
               </div>
             </div>
@@ -324,7 +391,7 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
         {/* FEATURE 1: Clearly Visible Assigned Counsellor Section */}
         {(() => {
           const assignedCounsellor = client.assignedCounsellorId
-            ? staff.find((s) => s.id === client.assignedCounsellorId)
+            ? staff.find((s) => matchesCounsellorIdentity(client, s))
             : null;
           const counsellorWhatsApp = assignedCounsellor?.whatsappNumber || assignedCounsellor?.phone;
           const cleanDigits = counsellorWhatsApp ? counsellorWhatsApp.replace(/\D/g, '') : '';
@@ -417,7 +484,7 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
                     className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-sm transition-all cursor-pointer shrink-0"
                   >
                     <UserCheck className="w-4 h-4" />
-                    <span>Change Counsellor</span>
+                    <span>{client.assignedCounsellorId ? 'Change Counsellor' : 'Assign Counsellor'}</span>
                   </button>
                 ) : (
                   <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gray-100 border border-gray-200 text-gray-400 text-[11px] font-medium shrink-0">
@@ -750,7 +817,12 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
               </p>
             </div>
 
-            {submissions.length === 0 ? (
+            {isLoadingDetails && submissions.length === 0 ? (
+              <div className="py-12 text-center text-xs text-gray-500 space-y-2">
+                <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-red-600 mx-auto" />
+                <p>Loading assessment responses from Cloud Firestore...</p>
+              </div>
+            ) : submissions.length === 0 ? (
               <div className="py-12 text-center text-xs text-gray-500">
                 No assessments submitted yet. The client is currently at {client.currentStageName}.
               </div>
@@ -906,9 +978,16 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
                 />
               </div>
 
+              {noteError && (
+                <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2 font-medium">
+                  {noteError}
+                </div>
+              )}
+
               <button
                 type="submit"
-                className="w-full py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-md shadow-red-500/20 flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                disabled={isSavingNote || !newNoteContent.trim()}
+                className="w-full py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-bold text-xs shadow-md shadow-red-500/20 flex items-center justify-center gap-1.5 transition-all cursor-pointer"
               >
                 <Send className="w-3.5 h-3.5" />
                 <span>Save Case Note</span>
@@ -1163,18 +1242,18 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
                   <option value="">[ Select Counsellor ▼ ]</option>
                   {counsellors.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.name} {c.id === client.assignedCounsellorId ? '(Current)' : ''}
+                      {c.name} {matchesCounsellorIdentity(client, c) ? '(Current)' : ''}
                     </option>
                   ))}
                 </select>
 
                 {/* Available counsellors list per user prompt specification */}
                 <div className="mt-3 p-3 bg-gray-50/80 rounded-xl border border-gray-100 text-xs">
-                  <span className="font-bold text-gray-700 block mb-1">Available counsellors:</span>
+                  <span className="font-bold text-gray-700 block mb-1">Available active counsellors:</span>
                   <ul className="list-disc list-inside space-y-0.5 text-gray-600">
                     {counsellors.map((c) => (
-                      <li key={c.id} className={c.id === client.assignedCounsellorId ? 'font-bold text-red-600' : ''}>
-                        {c.name} {c.id === client.assignedCounsellorId ? '(Currently assigned)' : ''}
+                      <li key={c.id} className={matchesCounsellorIdentity(client, c) ? 'font-bold text-red-600' : ''}>
+                        {c.name} {matchesCounsellorIdentity(client, c) ? '(Currently assigned)' : ''}
                       </li>
                     ))}
                   </ul>
@@ -1209,11 +1288,20 @@ export const ClientProfile: React.FC<ClientProfileProps> = ({
               <button
                 type="button"
                 id="btn-confirm-change-counsellor"
-                disabled={!selectedNewCounsellorId || selectedNewCounsellorId === client.assignedCounsellorId}
+                disabled={
+                  !selectedNewCounsellorId ||
+                  (() => {
+                    const target = counsellors.find((c) => c.id === selectedNewCounsellorId);
+                    return (
+                      selectedNewCounsellorId === client.assignedCounsellorId ||
+                      Boolean(target && matchesCounsellorIdentity(client, target))
+                    );
+                  })()
+                }
                 onClick={handleExecuteChangeCounsellor}
                 className="px-5 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:opacity-40 disabled:cursor-not-allowed rounded-xl shadow-sm transition-all cursor-pointer"
               >
-                Change Counsellor
+                {client.assignedCounsellorId ? 'Change Counsellor' : 'Assign Counsellor'}
               </button>
             </div>
           </div>

@@ -16,9 +16,10 @@ export interface StaffUser {
   role: UserRole;
   phone?: string;
   whatsappNumber?: string; // Direct counsellor WhatsApp line
+  country?: string;
   assignedClientsCount: number;
   active: boolean;
-  status?: 'Active' | 'Inactive' | 'Archived' | 'Deactivated';
+  status?: 'Active' | 'Inactive' | 'Archived' | 'Deactivated' | 'Removed';
   authUid?: string;
 }
 
@@ -58,9 +59,14 @@ export interface Client {
   lastAssessmentName?: string;
   lastAssessmentDate?: string;
   assignedCounsellorId?: string;
+  assignedCounsellorAuthUid?: string;
   assignedCounsellorName?: string;
   assignedCounsellorPhone?: string;
   assignedCounsellorWhatsApp?: string;
+  assignmentStatus?: 'assigned' | 'unassigned_no_active_counsellor' | 'pending_super_admin_assignment' | 'reassigned';
+  assignmentUpdatedAt?: string;
+  assignmentNote?: string;
+  registrationRequestId?: string;
   lastActivityDate: string;
   totalAssessmentsCompleted: number;
   totalAssessmentsOverdue: number;
@@ -203,8 +209,11 @@ export interface NotificationLog {
   recipient?: string;
   recipientTarget?: string;
   recipientUserId?: string;
+  recipientRole?: string;
   counsellorId?: string;
+  counsellorAuthUid?: string;
   counsellorName?: string;
+  severity?: string;
   title?: string;
   isRead?: boolean;
   readAt?: string;
@@ -240,8 +249,10 @@ export interface CounsellorAssignmentHistory {
   clientId: string;
   clientName: string;
   previousCounsellorId?: string;
+  previousCounsellorAuthUid?: string;
   previousCounsellorName?: string;
   newCounsellorId: string;
+  newCounsellorAuthUid?: string;
   newCounsellorName: string;
   changedById: string;
   changedByName: string; // e.g. "Abiodun.Ayodeji" or "Ladipo.Abiose"

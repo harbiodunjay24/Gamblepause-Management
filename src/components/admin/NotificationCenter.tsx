@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Bell,
   Mail,
@@ -18,10 +18,20 @@ import { NotificationItem } from '../../types';
 
 export const NotificationCenter: React.FC = () => {
   const [notifications, setNotifications] = useState<NotificationItem[]>(dataService.getNotifications());
+  const [notifStatus, setNotifStatus] = useState(dataService.getNotificationsStatus());
   const [selectedChannel, setSelectedChannel] = useState<'All' | 'SMS' | 'Email' | 'WhatsApp'>('All');
   const [testRecipient, setTestRecipient] = useState('');
   const [testChannel, setTestChannel] = useState<'SMS' | 'Email'>('SMS');
   const [testSentNotice, setTestSentNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    dataService.ensureNotificationsLoaded();
+    const unsub = dataService.subscribe(() => {
+      setNotifications(dataService.getNotifications());
+      setNotifStatus(dataService.getNotificationsStatus());
+    });
+    return unsub;
+  }, []);
 
   // Counsellor Email Serverless API diagnostic test state
   const [customSmtpRecipient, setCustomSmtpRecipient] = useState('');
@@ -392,7 +402,23 @@ export const NotificationCenter: React.FC = () => {
           </div>
 
           <div className="divide-y divide-gray-100 max-h-[460px] overflow-y-auto">
-            {filteredLogs.length === 0 ? (
+            {notifStatus === 'loading' && filteredLogs.length === 0 ? (
+              <div className="py-16 text-center text-xs text-gray-500 space-y-2">
+                <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-red-600 mx-auto" />
+                <p>Loading notification delivery logs...</p>
+              </div>
+            ) : notifStatus === 'error' && filteredLogs.length === 0 ? (
+              <div className="py-16 text-center text-xs text-red-700 space-y-2">
+                <p>Unable to load notification logs from Cloud Firestore.</p>
+                <button
+                  type="button"
+                  onClick={() => dataService.ensureNotificationsLoaded(true)}
+                  className="px-3 py-1.5 rounded-lg bg-red-600 text-white font-bold cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : filteredLogs.length === 0 ? (
               <div className="py-16 text-center text-xs text-gray-400">
                 No notification activity found for this channel.
               </div>

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useDeferredValue } from 'react';
 import {
   BarChart3,
   PieChart,
@@ -41,6 +41,7 @@ import {
 } from '../../services/dataService';
 import { Client, StaffUser, AssessmentSubmission } from '../../types';
 import { NIGERIAN_STATES } from '../../data/demoData';
+import { getClientDisplayCountry } from '../../data/countries';
 import {
   exportAnalystReportExcel,
   exportAnalystReportCSV,
@@ -74,6 +75,7 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
   const [selectedCounsellor, setSelectedCounsellor] = useState<string>('all');
   const [selectedStage, setSelectedStage] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
 
   // Table pagination & inspect modal
   const [currentPage, setCurrentPage] = useState(1);
@@ -84,8 +86,9 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
   const [showExecutiveSummaryModal, setShowExecutiveSummaryModal] = useState(false);
   const [isGeneratingPDF, setIsGeneratingPDF] = useState(false);
 
-  // Subscribe to real-time changes in Firestore via DataService
+  // Subscribe to real-time changes in Firestore via DataService & load submissions on demand
   useEffect(() => {
+    dataService.ensureSubmissionsLoaded();
     const unsub = dataService.subscribe(() => {
       setTick((t) => t + 1);
       setLastSyncTime(new Date());
@@ -93,7 +96,9 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
     return () => unsub();
   }, []);
 
-  const isLoaded = dataService.isAuthoritativeLoaded();
+  const isLoaded = dataService.isClientsLoaded() || dataService.isAuthoritativeLoaded();
+  const submissionsStatus = dataService.getSubmissionsStatus();
+  const submissionsError = dataService.getSubmissionsError();
   const rawClients = dataService.getClients();
   const genuineClients = useMemo(() => rawClients.filter(isGenuineClient), [rawClients]);
   const submissions = dataService.getSubmissions();
@@ -104,14 +109,15 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
   const availableCountries = useMemo(() => {
     const set = new Set<string>();
     genuineClients.forEach((c) => {
-      if (c.country && c.country !== 'Not specified') {
-        set.add(c.country);
+      const displayCountry = getClientDisplayCountry(c);
+      if (displayCountry && displayCountry !== 'Not specified') {
+        set.add(displayCountry);
       }
     });
-    set.add('Nigeria');
-    set.add('Ghana');
-    set.add('Other African Countries');
-    return Array.from(set).sort();
+    if (set.size === 0) {
+      set.add('Nigeria');
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [genuineClients]);
 
   // Available states for chosen country
@@ -121,7 +127,7 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
       selectedCountry === 'all'
         ? genuineClients
         : genuineClients.filter((c) => {
-            const cCountry = c.country || (NIGERIAN_STATES.includes(c.state) ? 'Nigeria' : 'Not specified');
+            const cCountry = getClientDisplayCountry(c);
             return cCountry.toLowerCase() === selectedCountry.toLowerCase();
           });
 
@@ -146,7 +152,7 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
   const filteredClients = useMemo(() => {
     return genuineClients.filter((c) => {
       // 1. Search Query
-      if (searchQuery.trim() && !matchClientSearch(c, searchQuery)) {
+      if (deferredSearchQuery.trim() && !matchClientSearch(c, deferredSearchQuery)) {
         return false;
       }
 
@@ -165,7 +171,7 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
 
       // 3. Country Filter
       if (selectedCountry !== 'all') {
-        const cCountry = c.country || (NIGERIAN_STATES.includes(c.state) ? 'Nigeria' : 'Not specified');
+        const cCountry = getClientDisplayCountry(c);
         if (cCountry.toLowerCase() !== selectedCountry.toLowerCase()) return false;
       }
 
@@ -235,7 +241,7 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
     });
   }, [
     genuineClients,
-    searchQuery,
+    deferredSearchQuery,
     selectedStatus,
     selectedCountry,
     selectedState,
@@ -269,10 +275,13 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
 
     const overdueAssessments = activeCohort.filter((c) => isClientOverdue(c)).length;
 
-    // Filtered submissions: assessment responses belonging to filtered clients
+    // Filtered submissions: use loaded responses if ready, else client's authoritative completion counter
     const filteredClientIds = new Set(filteredClients.map((c) => c.id));
     const relevantSubmissions = submissions.filter((s) => filteredClientIds.has(s.clientId));
-    const completedAssessments = relevantSubmissions.length;
+    const completedAssessments =
+      submissionsStatus === 'loaded' || relevantSubmissions.length > 0
+        ? relevantSubmissions.length
+        : filteredClients.reduce((sum, c) => sum + (c.totalAssessmentsCompleted || 0), 0);
 
     const highRiskCount = filteredClients.filter((c) => {
       const r = (c.riskLevel || '').toLowerCase();
@@ -293,7 +302,7 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
       activeCohortCount: activeCohort.length,
       completionRate: totalClients > 0 ? ((completedClients / totalClients) * 100).toFixed(1) : '0.0',
     };
-  }, [filteredClients, submissions]);
+  }, [filteredClients, submissions, submissionsStatus]);
 
   // Status Distribution for Charts & Breakdown
   const statusDistribution = useMemo(() => {
@@ -448,11 +457,13 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
   };
 
   // Export handlers
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
     try {
-      exportAnalystReportExcel({
+      await dataService.ensureSubmissionsLoaded();
+      const latestSubs = dataService.getSubmissions();
+      await exportAnalystReportExcel({
         clients: filteredClients,
-        submissions,
+        submissions: latestSubs,
         metrics,
         filters: {
           dateRange: dateRange === 'custom' ? `${customStartDate} to ${customEndDate}` : dateRange,
@@ -715,6 +726,25 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
             className="text-red-600 hover:text-red-900 font-bold ml-2 cursor-pointer"
           >
             &times;
+          </button>
+        </div>
+      )}
+
+      {/* Submissions background sync error notice (non-blocking) */}
+      {submissionsStatus === 'error' && (
+        <div className="bg-amber-50 border border-amber-200 text-amber-900 text-xs px-4 py-3 rounded-xl flex items-center justify-between gap-3 shadow-xs print:hidden">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              <strong>Assessment Response Sync Notice:</strong> {submissionsError || 'Could not refresh detailed assessment submissions.'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => dataService.retrySubmissionsSync()}
+            className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold shrink-0 cursor-pointer"
+          >
+            Retry
           </button>
         </div>
       )}
@@ -1204,7 +1234,7 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
               <MapPin className="w-4 h-4 text-red-600" />
               <h3 className="text-sm font-black text-gray-900 tracking-tight">Geographic Concentration (Top States)</h3>
             </div>
-            <span className="text-[11px] text-gray-400 font-medium">Nigerian regional reach</span>
+            <span className="text-[11px] text-gray-400 font-medium">Regional &amp; country reach</span>
           </div>
 
           <div className="space-y-3 my-3">
@@ -1228,8 +1258,12 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
           </div>
 
           <div className="pt-3 border-t border-gray-100 flex items-center justify-between text-[11px] text-gray-500">
-            <span>Primary Country:</span>
-            <span className="font-bold text-gray-700">Nigeria (Pan-African clinical support)</span>
+            <span>Geographic Scope:</span>
+            <span className="font-bold text-gray-700">
+              {selectedCountry !== 'all'
+                ? selectedCountry
+                : `${availableCountries.length} ${availableCountries.length === 1 ? 'country' : 'countries'} represented`}
+            </span>
           </div>
         </div>
 
@@ -1381,7 +1415,7 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
                         {client.gender || 'Not specified'} / {typeof client.age === 'number' ? `${client.age}y` : 'N/A'}
                       </td>
                       <td className="px-4 py-3 text-gray-600">
-                        {client.state || 'Not specified'}, {client.country || 'Nigeria'}
+                        {client.state || 'Not specified'}, {getClientDisplayCountry(client)}
                       </td>
                       <td className="px-4 py-3 font-medium text-gray-800">
                         {client.currentStageName || `Stage ${completed + 1}`}
@@ -1486,7 +1520,7 @@ export const AnalystDashboard: React.FC<AnalystDashboardProps> = ({
               <div className="p-3 rounded-xl bg-gray-50 border border-gray-100">
                 <span className="text-[10px] font-bold text-gray-400 block uppercase">Location</span>
                 <span className="font-bold text-gray-800">
-                  {inspectClient.state || 'Not specified'}, {inspectClient.country || 'Nigeria'}
+                  {inspectClient.state || 'Not specified'}, {getClientDisplayCountry(inspectClient)}
                 </span>
               </div>
               <div className="p-3 rounded-xl bg-gray-50 border border-gray-100">

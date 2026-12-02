@@ -20,9 +20,12 @@ import {
   Info,
   HelpCircle,
   RefreshCw,
+  Globe,
 } from 'lucide-react';
 import { dataService } from '../../services/dataService';
 import { authService } from '../../services/authService';
+import { normalizeCountryInput, validateCountrySelection } from '../../data/countries';
+import { CountrySelect } from '../common/CountrySelect';
 import { StaffUser, UserRole } from '../../types';
 
 interface StaffAndRolesProps {
@@ -39,9 +42,11 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
     name: '',
     email: '',
     phone: '',
+    country: '',
     role: 'Counsellor' as UserRole,
     temporaryPassword: 'Gamblepause',
   });
+  const [isNewStaffOtherCountry, setIsNewStaffOtherCountry] = useState(false);
   const [addStaffError, setAddStaffError] = useState<string | null>(null);
   const [isAddingStaff, setIsAddingStaff] = useState(false);
 
@@ -84,6 +89,8 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
   const [newSuperAdminName, setNewSuperAdminName] = useState('');
   const [newSuperAdminEmail, setNewSuperAdminEmail] = useState('');
   const [newSuperAdminPhone, setNewSuperAdminPhone] = useState('');
+  const [newSuperAdminCountry, setNewSuperAdminCountry] = useState('');
+  const [isNewSuperAdminOtherCountry, setIsNewSuperAdminOtherCountry] = useState(false);
   const [newSuperAdminPassword, setNewSuperAdminPassword] = useState('');
   const [newSuperAdminConfirmPassword, setNewSuperAdminConfirmPassword] = useState('');
   const [createSuperAdminError, setCreateSuperAdminError] = useState<string | null>(null);
@@ -97,6 +104,16 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
     const email = newSuperAdminEmail.toLowerCase().trim();
     const password = newSuperAdminPassword.trim();
     const phone = newSuperAdminPhone.trim();
+    const countryErr = validateCountrySelection({
+      country: newSuperAdminCountry,
+      isOtherSelected: isNewSuperAdminOtherCountry,
+      required: false,
+    });
+    if (countryErr) {
+      setCreateSuperAdminError(countryErr);
+      return;
+    }
+    const country = normalizeCountryInput(newSuperAdminCountry);
 
     if (!name) {
       setCreateSuperAdminError('Full Name is required.');
@@ -128,6 +145,7 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
         name,
         email,
         phone,
+        ...(country ? { country } : {}),
         password,
       });
 
@@ -145,6 +163,8 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
       setNewSuperAdminName('');
       setNewSuperAdminEmail('');
       setNewSuperAdminPhone('');
+      setNewSuperAdminCountry('');
+      setIsNewSuperAdminOtherCountry(false);
       setNewSuperAdminPassword('');
       setNewSuperAdminConfirmPassword('');
       setShowCreateSuperAdminModal(false);
@@ -168,6 +188,17 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
       return;
     }
 
+    const staffCountryErr = validateCountrySelection({
+      country: newStaff.country,
+      isOtherSelected: isNewStaffOtherCountry,
+      required: false,
+    });
+    if (staffCountryErr) {
+      setAddStaffError(staffCountryErr);
+      return;
+    }
+    const cleanStaffCountry = normalizeCountryInput(newStaff.country);
+
     setIsAddingStaff(true);
     try {
       const staffMember: StaffUser = {
@@ -175,6 +206,7 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
         name: newStaff.name.trim(),
         email: newStaff.email.trim().toLowerCase(),
         phone: newStaff.phone.trim() || '+234 800 000 0000',
+        ...(cleanStaffCountry ? { country: cleanStaffCountry } : {}),
         role: newStaff.role,
         assignedClientsCount: 0,
         active: true,
@@ -196,9 +228,11 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
         name: '',
         email: '',
         phone: '',
+        country: '',
         role: 'Counsellor',
         temporaryPassword: 'Gamblepause',
       });
+      setIsNewStaffOtherCountry(false);
       setActionFeedback({
         type: 'success',
         message: `Account for ${staffMember.name} created successfully with Firebase Authentication & Firestore records.`,
@@ -743,6 +777,12 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
                     <span>{member.phone}</span>
                   </div>
                 )}
+                {member.country && (
+                  <div className="flex items-center gap-2">
+                    <Globe className="w-3.5 h-3.5 text-gray-400" />
+                    <span>{member.country}</span>
+                  </div>
+                )}
                 {member.assignedClientsCount !== undefined && (
                   <div className="text-[11px] text-gray-400">
                     Active Caseload: <strong className="text-gray-700">{member.assignedClientsCount}</strong> clients
@@ -1036,6 +1076,10 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
                 <span className="font-bold text-gray-900">{viewingStaff.phone || 'N/A'}</span>
               </div>
               <div className="flex justify-between items-center p-2.5 bg-gray-50 rounded-xl">
+                <span className="text-gray-500 font-semibold">Country:</span>
+                <span className="font-bold text-gray-900">{viewingStaff.country || 'Not specified'}</span>
+              </div>
+              <div className="flex justify-between items-center p-2.5 bg-gray-50 rounded-xl">
                 <span className="text-gray-500 font-semibold">Role:</span>
                 <span className="font-bold text-gray-900">{viewingStaff.role}</span>
               </div>
@@ -1114,8 +1158,8 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
 
       {/* Add Staff Modal */}
       {showAddModal && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl p-6 border border-gray-200 shadow-2xl max-w-md w-full space-y-4">
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl p-6 border border-gray-200 shadow-2xl max-w-md w-full space-y-4 my-8">
             <div className="flex items-center justify-between pb-2 border-b border-gray-100">
               <h3 className="text-base font-bold text-gray-950">Add Authorized Staff Member</h3>
               <button
@@ -1172,6 +1216,19 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
                   className="w-full p-2.5 rounded-xl border border-gray-200 bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-red-500"
                 />
               </div>
+
+              <CountrySelect
+                id="add-staff-country"
+                label="Country"
+                allowClear
+                placeholder="Select country..."
+                value={newStaff.country}
+                onOtherModeChange={setIsNewStaffOtherCountry}
+                onChange={(val, meta) => {
+                  setIsNewStaffOtherCountry(Boolean(meta?.isOtherSelected));
+                  setNewStaff({ ...newStaff, country: val });
+                }}
+              />
 
               <div>
                 <label className="block font-bold text-gray-800 mb-1">Designated Role</label>
@@ -1308,6 +1365,19 @@ export const StaffAndRoles: React.FC<StaffAndRolesProps> = ({ currentUser }) => 
                   className="w-full p-2.5 rounded-xl border border-gray-300 bg-white focus:outline-none focus:ring-2 focus:ring-red-500 text-xs"
                 />
               </div>
+
+              <CountrySelect
+                id="create-superadmin-country"
+                label="Country"
+                allowClear
+                placeholder="Select country..."
+                value={newSuperAdminCountry}
+                onOtherModeChange={setIsNewSuperAdminOtherCountry}
+                onChange={(val, meta) => {
+                  setIsNewSuperAdminOtherCountry(Boolean(meta?.isOtherSelected));
+                  setNewSuperAdminCountry(val);
+                }}
+              />
 
               <div>
                 <label className="block font-bold text-gray-800 mb-1">

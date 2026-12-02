@@ -12,6 +12,9 @@ import {
   HeartHandshake,
 } from 'lucide-react';
 import { SECTION_5_DIAGNOSTIC_QUESTIONS, SECTION_6_GPDS_QUESTIONS } from '../../data/gamblepauseMaterials';
+import { NIGERIAN_STATES } from '../../data/demoData';
+import { normalizeCountryInput, validateCountrySelection } from '../../data/countries';
+import { CountrySelect } from '../common/CountrySelect';
 import { Client } from '../../types';
 
 interface GpaRecovery1FormProps {
@@ -21,6 +24,7 @@ interface GpaRecovery1FormProps {
     section5Score: number;
     gpdsScore: number;
     totalScore: number;
+    country?: string;
   }) => void;
   isSubmitting: boolean;
 }
@@ -36,6 +40,14 @@ export const GpaRecovery1Form: React.FC<GpaRecovery1FormProps> = ({
   const [sex, setSex] = useState<'Male' | 'Female' | 'Other' | 'Prefer not to say'>(client.gender || 'Male');
   const [maritalStatus, setMaritalStatus] = useState(client.maritalStatus || 'Single');
   const [occupation, setOccupation] = useState(client.occupation || '');
+  const [country, setCountry] = useState(() => {
+    const existing = String(client.country || '').trim();
+    if (existing && existing.toLowerCase() !== 'not specified' && existing.toLowerCase() !== 'other') {
+      return existing;
+    }
+    return client.state && NIGERIAN_STATES.includes(client.state) ? 'Nigeria' : '';
+  });
+  const [isOtherCountry, setIsOtherCountry] = useState(false);
   const [bettingPlatforms, setBettingPlatforms] = useState('');
   const [firstBetAge, setFirstBetAge] = useState<number | string>('');
   const [gamblingTypes, setGamblingTypes] = useState<string[]>([]);
@@ -114,6 +126,17 @@ export const GpaRecovery1Form: React.FC<GpaRecovery1FormProps> = ({
       return;
     }
 
+    const countryValidationError = validateCountrySelection({
+      country,
+      isOtherSelected: isOtherCountry,
+      required: true,
+    });
+    if (countryValidationError) {
+      setValidationError(`Section 1: ${countryValidationError}`);
+      window.scrollTo({ top: 100, behavior: 'smooth' });
+      return;
+    }
+
     if (Object.keys(sec5Answers).length < SECTION_5_DIAGNOSTIC_QUESTIONS.length) {
       setValidationError(
         `Please answer all 19 questions in Section 5 Diagnostic Screen. (${Object.keys(sec5Answers).length}/19 answered)`
@@ -134,12 +157,15 @@ export const GpaRecovery1Form: React.FC<GpaRecovery1FormProps> = ({
 
     setValidationError(null);
 
+    const cleanCountry = normalizeCountryInput(country);
+
     // Compile answer payloads
     const answers = [
       { questionId: 'sec1_fullname', questionText: 'Full Name', answer: fullName },
       { questionId: 'sec1_age', questionText: 'Age', answer: age },
       { questionId: 'sec1_sex', questionText: 'Sex / Gender', answer: sex },
       { questionId: 'sec1_marital_status', questionText: 'Marital Status', answer: maritalStatus },
+      { questionId: 'sec1_country', questionText: 'Country', answer: cleanCountry },
       { questionId: 'sec1_occupation', questionText: 'Occupation', answer: occupation },
       { questionId: 'sec1_betting_platform', questionText: 'What Online Betting Platform do you use?', answer: bettingPlatforms },
       { questionId: 'sec1_first_bet_age', questionText: 'Age when you placed your first Bet?', answer: firstBetAge },
@@ -186,6 +212,7 @@ export const GpaRecovery1Form: React.FC<GpaRecovery1FormProps> = ({
       section5Score,
       gpdsScore,
       totalScore: totalCombinedScore,
+      country: cleanCountry,
     });
   };
 
@@ -291,6 +318,20 @@ export const GpaRecovery1Form: React.FC<GpaRecovery1FormProps> = ({
               value={occupation}
               onChange={(e) => setOccupation(e.target.value)}
               className="w-full px-3.5 py-2.5 rounded-lg border border-gray-300 text-sm focus:ring-2 focus:ring-red-500 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <CountrySelect
+              id="sec1-country"
+              label="Country"
+              required
+              value={country}
+              onOtherModeChange={setIsOtherCountry}
+              onChange={(val, meta) => {
+                setIsOtherCountry(Boolean(meta?.isOtherSelected));
+                setCountry(val);
+              }}
             />
           </div>
 

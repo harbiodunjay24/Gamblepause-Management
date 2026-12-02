@@ -94,7 +94,7 @@ export const ClientAssessment: React.FC<ClientAssessmentProps> = ({
             </h1>
             <p className="text-sm text-gray-600 mt-2">
               Hello <strong className="text-gray-900">{client.preferredName || client.firstName}</strong>, you have already completed <strong className="text-gray-900">{form.name}</strong> on{' '}
-              {new Date(priorSubmission!.submittedAt).toLocaleDateString('en-GB', {
+              {new Date(priorSubmission?.submittedAt || client.lastAssessmentDate || new Date().toISOString()).toLocaleDateString('en-GB', {
                 day: 'numeric',
                 month: 'long',
                 year: 'numeric',
@@ -157,10 +157,15 @@ export const ClientAssessment: React.FC<ClientAssessmentProps> = ({
     section5Score?: number;
     gpdsScore?: number;
     totalScore?: number;
+    country?: string;
   }) => {
     setIsSubmitting(true);
     setValidationError(null);
     try {
+      if (payload.country) {
+        await dataService.syncClientCountryFromIntake(client.id, payload.country);
+      }
+
       const res = await dataService.submitAssessment({
         clientId: client.id,
         formId: form.id,

@@ -2,7 +2,12 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Helper authentication functions
+    // =========================================================================
+    // Helper authentication, active-account & immutable staff-identity checks
+    // Uses .get(key, default) everywhere so legacy documents missing optional
+    // fields (e.g. `active`, `status`, `deleted`) never throw evaluation errors.
+    // =========================================================================
+
     function isAuthenticated() {
       return request.auth != null;
     }
@@ -15,51 +20,152 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
+    function isInactiveStatus(val) {
+      return val in [
+        'Deactivated', 'deactivated',
+        'Removed', 'removed',
+        'Inactive', 'inactive',
+        'Archived', 'archived',
+        'Suspended', 'suspended',
+        'Disabled', 'disabled'
+      ];
+    }
+
+    // Active-account gate:
+    // - Legacy docs missing `active` or `status` default to active so existing staff are not locked out.
+    // - Explicitly false `active`, soft-delete flags (`deleted`/`isDeleted`), or any inactive `status`
+    //   immediately revokes access (including for bootstrap emails once `/users/{uid}` exists).
+    function isActiveUser() {
+      return !hasUserData() || (
+        getUserData().get('active', true) != false &&
+        getUserData().get('deleted', false) != true &&
+        getUserData().get('isDeleted', false) != true &&
+        !isInactiveStatus(getUserData().get('status', 'Active'))
+      );
+    }
+
     function isSuperAdmin() {
-      return isAuthenticated() && (
+      return isAuthenticated() && isActiveUser() && (
         request.auth.token.email in ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org', 'stevobenjo@gmail.com'] ||
-        (hasUserData() && (getUserData().role == 'Super Admin' || getUserData().username in ['Abiodun.Ayodeji', 'Ladipo.Abiose', 'Steven.Benjamin']))
+        (hasUserData() && (
+          getUserData().get('role', '') == 'Super Admin' ||
+          getUserData().get('username', '') in ['Abiodun.Ayodeji', 'Ladipo.Abiose', 'Steven.Benjamin']
+        ))
       );
     }
 
     function isCounsellor() {
-      return isAuthenticated() && (
+      return isAuthenticated() && isActiveUser() && (
         isSuperAdmin() ||
-        (hasUserData() && getUserData().role == 'Counsellor')
+        (hasUserData() && getUserData().get('role', '') == 'Counsellor')
       );
     }
 
     function isAnalyst() {
-      return isAuthenticated() && (
+      return isAuthenticated() && isActiveUser() && (
         request.auth.token.email in ['harbiodunjay2027@gmail.com', 'harbiodunjay20@gmail.com'] ||
-        (hasUserData() && (getUserData().role == 'Analyst' || getUserData().role == 'Analyst / Viewer' || getUserData().role == 'Viewer'))
+        (hasUserData() && getUserData().get('role', '') in ['Analyst', 'Analyst / Viewer', 'Viewer'])
       );
     }
 
     function isStaff() {
-      return isAuthenticated() && (
+      return isAuthenticated() && isActiveUser() && (
         isSuperAdmin() ||
         isCounsellor() ||
         isAnalyst() ||
-        (hasUserData() && getUserData().role in ['Staff', 'Analyst / Viewer', 'Analyst', 'Viewer'])
+        (hasUserData() && getUserData().get('role', '') in ['Staff', 'Analyst / Viewer', 'Analyst', 'Viewer'])
       );
     }
 
-    // Users collection: only Super Admin can write/create privileged roles; users can update own profile without role escalation
+    // Verifies legacy `/staff/{staffDocId}` ownership strictly against the Super-Admin-managed
+    // `/staff` collection (which counsellors cannot write). Never uses display names.
+    function isVerifiedStaffDocOwner(staffDocId) {
+      return staffDocId is string &&
+        staffDocId != '' &&
+        exists(/databases/$(database)/documents/staff/$(staffDocId)) &&
+        get(/databases/$(database)/documents/staff/$(staffDocId)).data.get('authUid', '') == request.auth.uid &&
+        get(/databases/$(database)/documents/staff/$(staffDocId)).data.get('role', '') == 'Counsellor' &&
+        get(/databases/$(database)/documents/staff/$(staffDocId)).data.get('active', true) != false &&
+        get(/databases/$(database)/documents/staff/$(staffDocId)).data.get('deleted', false) != true &&
+        get(/databases/$(database)/documents/staff/$(staffDocId)).data.get('isDeleted', false) != true &&
+        !isInactiveStatus(get(/databases/$(database)/documents/staff/$(staffDocId)).data.get('status', 'Active'));
+    }
+
+    // Strict single-document / write authorization for counsellor clinical access:
+    // 1. Primary: Firebase Auth UID via `assignedCounsellorAuthUid == request.auth.uid`.
+    // 2. Legacy compatibility (ONLY when `assignedCounsellorAuthUid` is absent/empty so a stale
+    //    `assignedCounsellorId` can never grant access to a client reassigned to another counsellor):
+    //    either `assignedCounsellorId == request.auth.uid` or verified immutable `/staff/{id}` ownership.
+    // Display names (`assignedCounsellorName`) are NEVER used for authorization.
+    function isAssignedCounsellorForClientDataStrict(clientData) {
+      return isCounsellor() && (
+        clientData.get('assignedCounsellorAuthUid', '') == request.auth.uid ||
+        (
+          clientData.get('assignedCounsellorAuthUid', '') == '' && (
+            clientData.get('assignedCounsellorId', '') == request.auth.uid ||
+            isVerifiedStaffDocOwner(clientData.get('assignedCounsellorId', ''))
+          )
+        )
+      );
+    }
+
+    // Query-provable list authorization for counsellor caseload queries:
+    // Matches `where('assignedCounsellorAuthUid', '==', uid)`, `where('assignedCounsellorId', '==', uid)`,
+    // and legacy `where('assignedCounsellorId', '==', verifiedStaffId)` without using display names.
+    function isAssignedCounsellorForClientList(clientData) {
+      return isCounsellor() && (
+        clientData.get('assignedCounsellorAuthUid', '') == request.auth.uid ||
+        clientData.get('assignedCounsellorId', '') == request.auth.uid ||
+        isVerifiedStaffDocOwner(clientData.get('assignedCounsellorId', ''))
+      );
+    }
+
+    function isAssignedCounsellorForClient(clientId) {
+      return clientId is string &&
+        clientId != '' &&
+        exists(/databases/$(database)/documents/clients/$(clientId)) &&
+        isAssignedCounsellorForClientDataStrict(get(/databases/$(database)/documents/clients/$(clientId)).data);
+    }
+
+    // Strict notification ownership check — UID and verified `/staff/{id}` only; no display names.
+    function isOwnNotification(notifData) {
+      return notifData.get('counsellorAuthUid', '') == request.auth.uid ||
+        notifData.get('counsellorId', '') == request.auth.uid ||
+        notifData.get('recipientTarget', '') == request.auth.uid ||
+        notifData.get('recipientUserId', '') == request.auth.uid ||
+        isVerifiedStaffDocOwner(notifData.get('counsellorId', ''));
+    }
+
+    // =========================================================================
+    // Users collection
+    // - Only Super Admin can create privileged roles or change identity/RBAC/status fields.
+    // - Self-updates lock `role`, `active`, `status`, `deleted`, `isDeleted`, `staffId`,
+    //   `authUid`, `username`, and `name` so no user can spoof another staff member's identity.
+    // =========================================================================
     match /users/{userId} {
       allow read: if isStaff() || (isAuthenticated() && request.auth.uid == userId);
       allow create: if isSuperAdmin() || (
         isAuthenticated() && request.auth.uid == userId &&
-        (!('role' in request.resource.data) || request.resource.data.role == 'Client')
+        request.resource.data.get('role', 'Client') == 'Client' &&
+        request.resource.data.get('active', true) == true &&
+        request.resource.data.get('staffId', '') == ''
       );
       allow update: if isSuperAdmin() || (
         isAuthenticated() && request.auth.uid == userId &&
-        (!('role' in request.resource.data) || request.resource.data.role == resource.data.role)
+        request.resource.data.get('role', 'Client') == resource.data.get('role', 'Client') &&
+        request.resource.data.get('active', true) == resource.data.get('active', true) &&
+        request.resource.data.get('status', 'Active') == resource.data.get('status', 'Active') &&
+        request.resource.data.get('deleted', false) == resource.data.get('deleted', false) &&
+        request.resource.data.get('isDeleted', false) == resource.data.get('isDeleted', false) &&
+        request.resource.data.get('staffId', '') == resource.data.get('staffId', '') &&
+        request.resource.data.get('authUid', '') == resource.data.get('authUid', '') &&
+        request.resource.data.get('username', '') == resource.data.get('username', '') &&
+        request.resource.data.get('name', '') == resource.data.get('name', '')
       );
       allow delete: if isSuperAdmin();
     }
 
-    // Staff collection: readable by staff, writable by Super Admin
+    // Staff collection: readable by active staff, writable strictly by Super Admin
     match /staff/{staffId} {
       allow read: if isStaff();
       allow write: if isSuperAdmin();
@@ -67,48 +173,67 @@ service cloud.firestore {
 
     // Clients collection:
     // - Super Admin can read and manage ALL clients
-    // - Counsellor can ONLY read/update clients explicitly assigned to them
-    // - Authenticated clients can create, read, and update their own client document
-    // - Database-level enforcement prevents unassigned staff or other clients from accessing records
+    // - Active Counsellor can ONLY read/update clients assigned via verified UID or verified `/staff/{id}`
+    //   and CANNOT modify `authUid` or counsellor assignment fields (`assignedCounsellor*`)
+    // - Analysts retain read-only reporting access
+    // - Authenticated clients can create, read, and update their own client document without tampering with ownership/assignment
     match /clients/{clientId} {
       allow create: if isAuthenticated()
-                    && (request.resource.data.authUid == request.auth.uid || isSuperAdmin())
-                    && request.resource.data.consentGiven == true
-                    && request.resource.data.id != null
-                    && request.resource.data.firstName != null;
-      allow read: if isSuperAdmin() || isAnalyst() || (
-        isCounsellor() && (
-          resource.data.assignedCounsellorId == request.auth.uid ||
-          (hasUserData() && resource.data.assignedCounsellorName == getUserData().name)
-        )
-      ) || (
+                    && (request.resource.data.get('authUid', '') == request.auth.uid || isSuperAdmin())
+                    && request.resource.data.get('consentGiven', false) == true
+                    && request.resource.data.get('id', null) != null
+                    && request.resource.data.get('firstName', null) != null;
+      allow get: if isSuperAdmin() || isAnalyst() || isAssignedCounsellorForClientDataStrict(resource.data) || (
         isAuthenticated() && (
-          resource.data.authUid == request.auth.uid ||
-          resource.data.secureAccessKey == request.auth.uid
+          resource.data.get('authUid', '') == request.auth.uid ||
+          resource.data.get('secureAccessKey', '') == request.auth.uid
+        )
+      );
+      allow list: if isSuperAdmin() || isAnalyst() || isAssignedCounsellorForClientList(resource.data) || (
+        isAuthenticated() && (
+          resource.data.get('authUid', '') == request.auth.uid ||
+          resource.data.get('secureAccessKey', '') == request.auth.uid
         )
       );
       allow update: if isSuperAdmin() || (
-        isCounsellor() && (
-          resource.data.assignedCounsellorId == request.auth.uid ||
-          (hasUserData() && resource.data.assignedCounsellorName == getUserData().name)
-        )
+        isAssignedCounsellorForClientDataStrict(resource.data) &&
+        request.resource.data.get('authUid', '') == resource.data.get('authUid', '') &&
+        request.resource.data.get('assignedCounsellorId', null) == resource.data.get('assignedCounsellorId', null) &&
+        request.resource.data.get('assignedCounsellorAuthUid', null) == resource.data.get('assignedCounsellorAuthUid', null) &&
+        request.resource.data.get('assignedCounsellorName', null) == resource.data.get('assignedCounsellorName', null)
       ) || (
-        isAuthenticated() && resource.data.authUid == request.auth.uid
+        isAuthenticated() &&
+        resource.data.get('authUid', '') == request.auth.uid &&
+        request.resource.data.get('authUid', '') == resource.data.get('authUid', '') &&
+        request.resource.data.get('assignedCounsellorId', null) == resource.data.get('assignedCounsellorId', null) &&
+        request.resource.data.get('assignedCounsellorAuthUid', null) == resource.data.get('assignedCounsellorAuthUid', null) &&
+        request.resource.data.get('assignedCounsellorName', null) == resource.data.get('assignedCounsellorName', null)
       );
       allow delete: if isSuperAdmin();
     }
 
     // Notifications:
-    // Super Admins read all; Counsellors can read notifications addressed specifically to them
+    // Super Admins read/manage all; active Counsellors read & mark-read only their own notifications
+    // without modifying routing/recipient/client fields; deletion is Super Admin only.
     match /notifications/{notifId} {
-      allow read: if isSuperAdmin() || (
-        isCounsellor() && (
-          resource.data.counsellorId == request.auth.uid ||
-          resource.data.recipientTarget == request.auth.uid ||
-          resource.data.counsellorName == getUserData().name
-        )
+      allow read: if isSuperAdmin() || (isCounsellor() && isOwnNotification(resource.data));
+      allow create: if isSuperAdmin() || isCounsellor() || (
+        isAuthenticated() &&
+        request.resource.data.get('clientId', '') is string &&
+        request.resource.data.get('clientId', '') != '' &&
+        exists(/databases/$(database)/documents/clients/$(request.resource.data.clientId)) &&
+        get(/databases/$(database)/documents/clients/$(request.resource.data.clientId)).data.get('authUid', '') == request.auth.uid
       );
-      allow write: if isStaff();
+      allow update: if isSuperAdmin() || (
+        isCounsellor() &&
+        isOwnNotification(resource.data) &&
+        request.resource.data.get('counsellorId', null) == resource.data.get('counsellorId', null) &&
+        request.resource.data.get('counsellorAuthUid', null) == resource.data.get('counsellorAuthUid', null) &&
+        request.resource.data.get('recipientTarget', null) == resource.data.get('recipientTarget', null) &&
+        request.resource.data.get('recipientUserId', null) == resource.data.get('recipientUserId', null) &&
+        request.resource.data.get('clientId', null) == resource.data.get('clientId', null)
+      );
+      allow delete: if isSuperAdmin();
     }
 
     // Forms collection: readable publicly for assessment questions; writable only by Super Admin
@@ -127,47 +252,57 @@ service cloud.firestore {
     match /assessmentResponses/{responseId} {
       allow create: if isAuthenticated() && (
         isSuperAdmin() ||
-        request.resource.data.authUid == request.auth.uid ||
-        (request.resource.data.clientId != null &&
+        request.resource.data.get('authUid', '') == request.auth.uid ||
+        (request.resource.data.get('clientId', '') is string &&
+         request.resource.data.get('clientId', '') != '' &&
          exists(/databases/$(database)/documents/clients/$(request.resource.data.clientId)) &&
-         get(/databases/$(database)/documents/clients/$(request.resource.data.clientId)).data.authUid == request.auth.uid)
+         get(/databases/$(database)/documents/clients/$(request.resource.data.clientId)).data.get('authUid', '') == request.auth.uid)
       );
       allow read: if isSuperAdmin() || isAnalyst() || (
         isAuthenticated() && (
-          resource.data.authUid == request.auth.uid ||
-          (resource.data.clientId != null &&
+          resource.data.get('authUid', '') == request.auth.uid ||
+          (resource.data.get('clientId', '') is string &&
+           resource.data.get('clientId', '') != '' &&
            exists(/databases/$(database)/documents/clients/$(resource.data.clientId)) &&
-           get(/databases/$(database)/documents/clients/$(resource.data.clientId)).data.authUid == request.auth.uid)
+           get(/databases/$(database)/documents/clients/$(resource.data.clientId)).data.get('authUid', '') == request.auth.uid)
         )
-      ) || (
-        isCounsellor() && (
-          get(/databases/$(database)/documents/clients/$(resource.data.clientId)).data.assignedCounsellorId == request.auth.uid ||
-          get(/databases/$(database)/documents/clients/$(resource.data.clientId)).data.assignedCounsellorName == getUserData().name
-        )
+      ) || isAssignedCounsellorForClient(resource.data.get('clientId', ''));
+      allow update: if isSuperAdmin() || (
+        isAssignedCounsellorForClient(resource.data.get('clientId', '')) &&
+        request.resource.data.get('clientId', '') == resource.data.get('clientId', '') &&
+        request.resource.data.get('authUid', '') == resource.data.get('authUid', '')
       );
-      allow update: if isSuperAdmin() || isCounsellor();
       allow delete: if isSuperAdmin();
     }
 
-    // Case Notes: Confidential clinical records
+    // Case Notes: Confidential clinical records — restricted strictly to Super Admin & assigned Counsellor
     match /caseNotes/{noteId} {
       allow read: if isSuperAdmin() || (
         isCounsellor() && (
-          resource.data.authorId == request.auth.uid ||
-          get(/databases/$(database)/documents/clients/$(resource.data.clientId)).data.assignedCounsellorId == request.auth.uid
+          resource.data.get('authorId', '') == request.auth.uid ||
+          isVerifiedStaffDocOwner(resource.data.get('authorId', '')) ||
+          isAssignedCounsellorForClient(resource.data.get('clientId', ''))
         )
       );
-      allow create: if isCounsellor();
+      allow create: if isSuperAdmin() || (
+        isCounsellor() &&
+        request.resource.data.get('authorId', '') == request.auth.uid &&
+        isAssignedCounsellorForClient(request.resource.data.get('clientId', ''))
+      );
       allow update, delete: if isSuperAdmin();
     }
 
     // Counsellor Reassignment & Transfer History
-    // Super Admins read and manage all; Counsellors can read assignments involving their assigned clients
+    // Super Admins read and manage all; active Counsellors can read assignments involving their UID or verified `/staff/{id}`
     match /counsellorAssignments/{assignmentId} {
       allow read: if isSuperAdmin() || (
         isCounsellor() && (
-          resource.data.newCounsellorId == request.auth.uid ||
-          resource.data.previousCounsellorId == request.auth.uid
+          resource.data.get('newCounsellorAuthUid', '') == request.auth.uid ||
+          resource.data.get('newCounsellorId', '') == request.auth.uid ||
+          resource.data.get('previousCounsellorAuthUid', '') == request.auth.uid ||
+          resource.data.get('previousCounsellorId', '') == request.auth.uid ||
+          isVerifiedStaffDocOwner(resource.data.get('newCounsellorId', '')) ||
+          isVerifiedStaffDocOwner(resource.data.get('previousCounsellorId', ''))
         )
       );
       allow create: if isSuperAdmin();
@@ -181,10 +316,20 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Global settings: readable by all, editable by Super Admin
+    // Global settings: public only for app config; authenticated for counters; Super Admin only for bulkAssignmentLock & others
     match /settings/{settingId} {
-      allow read: if true;
+      allow read: if settingId == 'app' || (settingId == 'counters' && isAuthenticated()) || isSuperAdmin();
       allow write: if isSuperAdmin();
+    }
+
+    // Transactional registration idempotency locks
+    match /registrationLocks/{lockId} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    // Persistent, resumable server-side bulk assignment jobs (Super Admin only)
+    match /bulkAssignmentJobs/{jobId} {
+      allow read, write: if isSuperAdmin();
     }
   }
 }

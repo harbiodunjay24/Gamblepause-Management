@@ -25,6 +25,7 @@ import {
 } from '../data/demoData';
 import { authService, AuthUser } from './authService';
 import { auth, db, isFirebaseConfigured } from '../lib/firebase';
+import { resolveApiUrl, describeApiTarget } from '../lib/apiClient';
 import {
   doc,
   updateDoc,
@@ -38,9 +39,107 @@ import {
   onSnapshot,
   query,
   where,
+  limit,
   serverTimestamp,
   writeBatch,
+  runTransaction,
 } from 'firebase/firestore';
+import { perfMonitor } from '../utils/perfMonitor';
+import { monitoringService, OperationType } from './monitoringService';
+import {
+  isStaffCounsellorEligible,
+  matchesCounsellorIdentity,
+  normalizeClientRecord,
+  resolveEligibleCounsellorsClientSide,
+  selectNextRoundRobinCounsellor,
+  selectWorkloadBalancedRoundRobinCounsellor,
+} from '../utils/roundRobinSelector';
+
+export interface BulkAssignmentSkippedRecord {
+  clientId: string;
+  clientName: string;
+  reason:
+    | 'test_or_probe'
+    | 'scanner'
+    | 'demo'
+    | 'deleted'
+    | 'invalid'
+    | 'duplicate_client_record'
+    | 'historical_completed_preserved'
+    | 'already_assigned_concurrently';
+  detail: string;
+}
+
+export interface BulkAssignmentCounsellorBreakdown {
+  counsellorId: string;
+  authUid: string;
+  name: string;
+  email: string;
+  beforeActiveCount: number;
+  beforeTotalCount: number;
+  newlyAssignedCount: number;
+  afterActiveCount: number;
+  afterTotalCount: number;
+}
+
+export type BulkAssignmentJobStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'partially_completed'
+  | 'failed';
+
+export interface BulkAssignmentJobSummary {
+  jobId: string;
+  status: BulkAssignmentJobStatus;
+  verified: boolean;
+  initiatedBy: { uid: string; name: string; email: string };
+  startedAt: string;
+  updatedAt: string;
+  completedAt?: string | null;
+  batchSize: number;
+  totalBatches: number;
+  completedBatches: number;
+  nextIndex: number;
+  previouslyUnassignedCount: number;
+  processedCount: number;
+  successCount: number;
+  skippedCount: number;
+  failureCount: number;
+  lastError?: string | null;
+}
+
+export interface BulkAssignmentReport {
+  runId: string;
+  jobId?: string;
+  jobStatus?: BulkAssignmentJobStatus;
+  verified?: boolean;
+  executedAt: string;
+  dryRun: boolean;
+  initiatedBy: { uid: string; name: string; email: string };
+  totalClientDocsScanned: number;
+  totalGenuineClients: number;
+  previouslyUnassignedCount: number;
+  newlyAssignedCount: number;
+  remainingUnassignedCount: number;
+  alreadyAssignedProtectedCount: number;
+  activeCounsellorsCount: number;
+  totalBatches?: number;
+  completedBatches?: number;
+  perCounsellorBreakdown: BulkAssignmentCounsellorBreakdown[];
+  skippedSummary: {
+    alreadyAssignedActive: number;
+    testOrProbeOrScanner: number;
+    demo: number;
+    deleted: number;
+    invalid: number;
+    duplicate: number;
+    historicalCompletedPreserved: number;
+    alreadyAssignedConcurrently: number;
+  };
+  skippedRecords: BulkAssignmentSkippedRecord[];
+  message: string;
+}
 
 const STORAGE_KEYS = {
   CLIENTS: 'gamblepause_clients',
@@ -54,6 +153,87 @@ const STORAGE_KEYS = {
   COUNSELLOR_ASSIGNMENTS: 'gamblepause_counsellor_assignments',
   SETTINGS: 'gamblepause_settings',
 };
+
+const TRANSIENT_FIRESTORE_CODES = new Set([
+  'unavailable',
+  'deadline-exceeded',
+  'aborted',
+  'resource-exhausted',
+  'internal',
+  'unknown',
+]);
+
+async function withFirestoreRetry<T>(
+  operationName: string,
+  fn: () => Promise<T>,
+  options?: {
+    retries?: number;
+    delayMs?: number;
+    timeoutMs?: number;
+    path?: string | null;
+    operationType?: OperationType;
+  }
+): Promise<T> {
+  const maxRetries = options?.retries ?? 1;
+  const delayMs = options?.delayMs ?? 450;
+  const timeoutMs = options?.timeoutMs ?? 12000;
+  const startedAt = Date.now();
+  let lastError: any;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const result = await Promise.race([
+        fn(),
+        new Promise<T>((_, reject) =>
+          setTimeout(() => reject(new Error(`${operationName} timed out after ${timeoutMs}ms`)), timeoutMs)
+        ),
+      ]);
+      const elapsed = Date.now() - startedAt;
+      monitoringService.recordSlowOperation(operationName, elapsed);
+      return result;
+    } catch (err: any) {
+      lastError = err;
+      const code = String(err?.code || '').toLowerCase();
+      const msg = String(err?.message || '').toLowerCase();
+      const isNonRetryable =
+        code.includes('permission-denied') ||
+        code.includes('unauthenticated') ||
+        code.includes('invalid-argument') ||
+        code.includes('not-found') ||
+        msg.includes('permission-denied');
+      const isTransient =
+        !isNonRetryable &&
+        (TRANSIENT_FIRESTORE_CODES.has(code) ||
+          msg.includes('timed out') ||
+          msg.includes('network') ||
+          msg.includes('offline') ||
+          msg.includes('unavailable'));
+
+      if (!isTransient || attempt >= maxRetries) {
+        monitoringService.recordEvent(
+          'firestore',
+          'error',
+          code ? `FS_${code.toUpperCase()}` : 'FS_OP_ERROR',
+          err?.message || `${operationName} failed`,
+          { path: options?.path ?? undefined, durationMs: Date.now() - startedAt }
+        );
+        throw err;
+      }
+
+      const expDelay = Math.round(delayMs * Math.pow(2, attempt) * (0.8 + Math.random() * 0.4));
+      monitoringService.recordEvent(
+        'firestore',
+        'warn',
+        'FS_RETRY',
+        `Retrying ${operationName} in ${expDelay}ms (attempt ${attempt + 2})`,
+        { path: options?.path ?? undefined }
+      );
+      await new Promise((resolve) => setTimeout(resolve, expDelay));
+    }
+  }
+
+  throw lastError;
+}
 
 /**
  * Recursively removes or converts undefined values to null to ensure Firestore setDoc/updateDoc
@@ -77,9 +257,15 @@ function cleanForFirestore<T>(data: T): T {
 }
 
 export type SyncStatus = 'loading' | 'synced' | 'syncing' | 'stale' | 'error';
+export type DomainLoadStatus = 'idle' | 'loading' | 'loaded' | 'error';
 
 class DataService {
   private clients: Client[] = [];
+  private genuineClientsCache: Client[] | null = null;
+  private readCacheVersion: number = 0;
+  private clientsViewCache: Map<string, Client[]> = new Map();
+  private staffViewCache: { version: number; userKey: string; data: StaffUser[] } | null = null;
+  private submissionsViewCache: { version: number; userKey: string; data: AssessmentSubmission[] } | null = null;
   private forms: FormDefinition[] = [];
   private workflows: WorkflowStage[] = [];
   private submissions: AssessmentSubmission[] = [];
@@ -90,49 +276,166 @@ class DataService {
   private counsellorAssignments: CounsellorAssignmentHistory[] = [];
   private listeners: Set<() => void> = new Set();
   private statusListeners: Set<(client: Client, oldStatus: ClientStatus, newStatus: ClientStatus) => void> = new Set();
-  private eventSource: EventSource | null = null;
   private firestoreClientsUnsubscribe: (() => void) | null = null;
+  private firestoreCounsellorClientsUnsubs: (() => void)[] = [];
   private firestoreWorkflowsUnsubscribe: (() => void) | null = null;
   private firestoreFormsUnsubscribe: (() => void) | null = null;
   private firestoreSettingsUnsubscribe: (() => void) | null = null;
   private firestoreAssessmentResponsesUnsubscribe: (() => void) | null = null;
+  private firestoreNotificationsUnsubscribe: (() => void) | null = null;
   private firestoreSyncActive: boolean = false;
   private authoritativeLoaded: boolean = false;
+  private clientsLoaded: boolean = false;
+  private staffLoaded: boolean = false;
+  private submissionsLoaded: boolean = false;
+  private submissionsStatus: DomainLoadStatus = 'idle';
+  private submissionsError: string | null = null;
+  private assignmentsStatus: DomainLoadStatus = 'idle';
+  private assignmentsError: string | null = null;
+  private notificationsStatus: DomainLoadStatus = 'idle';
+  private notificationsError: string | null = null;
+  private allCaseNotesStatus: DomainLoadStatus = 'idle';
+  private clientDetailLoadedIds: Set<string> = new Set();
+  private inFlightClientDetailBundles: Map<string, Promise<void>> = new Map();
+  private inFlightSubmissionsPromise: Promise<void> | null = null;
+  private inFlightAssignmentsPromise: Promise<void> | null = null;
+  private inFlightNotificationsPromise: Promise<void> | null = null;
+  private inFlightAllCaseNotesPromise: Promise<void> | null = null;
+  private inFlightStaffPromise: Promise<void> | null = null;
+  private lastStaffSyncAt: number = 0;
+  private lastSubmissionsSyncAt: number = 0;
+  private lastAssignmentsSyncAt: number = 0;
+  private lastNotificationsSyncAt: number = 0;
+  private lastClientsFingerprint: string = '';
+  private inFlightRegistrations: Set<string> = new Set();
+  private inFlightSubmissions: Set<string> = new Set();
   private isServerConfirmed: boolean = false;
   private syncStatus: SyncStatus = 'loading';
   private lastSyncTime: Date | null = null;
   private syncError: string | null = null;
   private offlineFallbackTimeout: any = null;
   private assessmentAccessMode: AssessmentAccessMode = 'scheduled';
+  private activeSyncUserKey: string | null = null;
+  private syncGeneration: number = 0;
+  private inFlightSyncPromise: Promise<void> | null = null;
+  private workflowReconciledForUid: string | null = null;
+  private dirtyStorageKeys: Set<string> = new Set();
+  private storageFlushTimer: any = null;
 
   constructor() {
     this.loadFromStorage();
     this.cleanseStaleStaff();
     this.cleanseWorkflows();
-    this.syncAllFromFirestore();
-    this.initRealtimeEvents();
-    // Re-sync with Firestore whenever auth state changes (e.g. login/logout)
+
+    // Sync public schemas once; authenticated collections sync once auth state settles
+    this.syncPublicSchemasFromFirestore().catch(() => {});
+
+    const initialUser = authService.getCurrentUser();
+    if (initialUser) {
+      this.activeSyncUserKey = `${initialUser.id}:${initialUser.role}`;
+      this.syncAllFromFirestore().catch(() => {});
+    }
+
+    // Re-sync with Firestore only when the authenticated identity/role meaningfully changes
     authService.subscribe((user) => {
       if (user) {
-        this.authoritativeLoaded = false;
-        this.isServerConfirmed = false;
-        this.syncStatus = 'loading';
-        this.syncAllFromFirestore();
-        if (user.role === 'Super Admin') {
-          this.reconcileCanonicalWorkflowIfSuperAdmin().catch(() => {});
+        const nextKey = `${user.id}:${user.role}`;
+        if (this.activeSyncUserKey === nextKey && this.firestoreSyncActive) {
+          return;
         }
-      } else {
+        this.activeSyncUserKey = nextKey;
+        this.syncGeneration++;
         this.clearFirestoreListeners();
-        this.clients = [];
         this.authoritativeLoaded = false;
+        this.clientsLoaded = false;
+        this.staffLoaded = false;
+        this.submissionsLoaded = false;
+        this.submissionsStatus = 'idle';
+        this.submissionsError = null;
+        this.assignmentsStatus = 'idle';
+        this.assignmentsError = null;
+        this.notificationsStatus = 'idle';
+        this.notificationsError = null;
+        this.allCaseNotesStatus = 'idle';
+        this.clientDetailLoadedIds.clear();
+        this.inFlightClientDetailBundles.clear();
         this.isServerConfirmed = false;
         this.syncStatus = 'loading';
-        try {
-          localStorage.removeItem(STORAGE_KEYS.CLIENTS);
-        } catch {}
+        this.syncError = null;
+        this.syncAllFromFirestore().catch(() => {});
+        if (user.role === 'Super Admin' && this.workflowReconciledForUid !== user.id) {
+          this.workflowReconciledForUid = user.id;
+          this.reconcileCanonicalWorkflowIfSuperAdmin(false).catch(() => {});
+        }
+        this.notify();
+      } else if (authService.isAuthReady() && authService.getProfileStatus() !== 'error') {
+        // Never wipe session data while auth profile resolution is merely retrying or failed transiently
+        this.clearSensitiveSessionData();
+        this.notify();
       }
-      this.notify();
     });
+  }
+
+  private invalidateReadCaches(): void {
+    this.readCacheVersion++;
+    this.genuineClientsCache = null;
+    this.clientsViewCache.clear();
+    this.staffViewCache = null;
+    this.submissionsViewCache = null;
+  }
+
+  private invalidateClientsCache(): void {
+    this.invalidateReadCaches();
+  }
+
+  private clearSensitiveSessionData(): void {
+    this.syncGeneration++;
+    this.activeSyncUserKey = null;
+    this.workflowReconciledForUid = null;
+    this.clearFirestoreListeners();
+    this.clients = [];
+    this.invalidateClientsCache();
+    this.submissions = [];
+    this.caseNotes = [];
+    this.notifications = [];
+    this.counsellorAssignments = [];
+    this.auditLogs = [];
+    this.staff = [];
+    this.authoritativeLoaded = false;
+    this.clientsLoaded = false;
+    this.staffLoaded = false;
+    this.submissionsLoaded = false;
+    this.submissionsStatus = 'idle';
+    this.submissionsError = null;
+    this.assignmentsStatus = 'idle';
+    this.assignmentsError = null;
+    this.notificationsStatus = 'idle';
+    this.notificationsError = null;
+    this.allCaseNotesStatus = 'idle';
+    this.clientDetailLoadedIds.clear();
+    this.inFlightClientDetailBundles.clear();
+    this.inFlightSubmissionsPromise = null;
+    this.inFlightAssignmentsPromise = null;
+    this.inFlightNotificationsPromise = null;
+    this.inFlightAllCaseNotesPromise = null;
+    this.inFlightStaffPromise = null;
+    this.lastStaffSyncAt = 0;
+    this.lastSubmissionsSyncAt = 0;
+    this.lastAssignmentsSyncAt = 0;
+    this.lastNotificationsSyncAt = 0;
+    this.lastClientsFingerprint = '';
+    this.isServerConfirmed = false;
+    this.syncStatus = 'loading';
+    this.syncError = null;
+    try {
+      localStorage.removeItem(STORAGE_KEYS.CLIENTS);
+      localStorage.removeItem(STORAGE_KEYS.SUBMISSIONS);
+      localStorage.removeItem(STORAGE_KEYS.CASE_NOTES);
+      localStorage.removeItem(STORAGE_KEYS.NOTIFICATIONS);
+      localStorage.removeItem(STORAGE_KEYS.COUNSELLOR_ASSIGNMENTS);
+      localStorage.removeItem(STORAGE_KEYS.AUDIT_LOGS);
+      localStorage.removeItem(STORAGE_KEYS.STAFF);
+    } catch {}
   }
 
   public clearFirestoreListeners(): void {
@@ -143,6 +446,12 @@ class DataService {
     if (this.firestoreClientsUnsubscribe) {
       this.firestoreClientsUnsubscribe();
       this.firestoreClientsUnsubscribe = null;
+    }
+    if (this.firestoreCounsellorClientsUnsubs.length > 0) {
+      this.firestoreCounsellorClientsUnsubs.forEach((u) => {
+        try { u(); } catch {}
+      });
+      this.firestoreCounsellorClientsUnsubs = [];
     }
     if (this.firestoreWorkflowsUnsubscribe) {
       this.firestoreWorkflowsUnsubscribe();
@@ -160,12 +469,44 @@ class DataService {
       this.firestoreAssessmentResponsesUnsubscribe();
       this.firestoreAssessmentResponsesUnsubscribe = null;
     }
+    if (this.firestoreNotificationsUnsubscribe) {
+      this.firestoreNotificationsUnsubscribe();
+      this.firestoreNotificationsUnsubscribe = null;
+    }
     this.firestoreSyncActive = false;
     this.isServerConfirmed = false;
   }
 
   public isAuthoritativeLoaded(): boolean {
     return this.authoritativeLoaded;
+  }
+
+  public isClientsLoaded(): boolean {
+    return this.clientsLoaded;
+  }
+
+  public isStaffLoaded(): boolean {
+    return this.staffLoaded;
+  }
+
+  public isSubmissionsLoaded(): boolean {
+    return this.submissionsLoaded;
+  }
+
+  public getSubmissionsStatus(): DomainLoadStatus {
+    return this.submissionsStatus;
+  }
+
+  public getSubmissionsError(): string | null {
+    return this.submissionsError;
+  }
+
+  public getAssignmentsStatus(): DomainLoadStatus {
+    return this.assignmentsStatus;
+  }
+
+  public getNotificationsStatus(): DomainLoadStatus {
+    return this.notificationsStatus;
   }
 
   public getSyncStatus(): SyncStatus {
@@ -180,85 +521,281 @@ class DataService {
     return this.syncError;
   }
 
-  public async ensureAuthoritativeData(): Promise<void> {
-    if (this.authoritativeLoaded && this.isServerConfirmed) return;
+  public async retrySync(): Promise<void> {
+    this.syncError = null;
+    this.syncStatus = 'loading';
+    this.activeSyncUserKey = null;
+    this.clearFirestoreListeners();
+    this.notify();
     await this.syncAllFromFirestore();
   }
 
-  /**
-   * Unified authoritative sync for Cloud Firestore collections based on authenticated role
-   */
-  public async syncAllFromFirestore(): Promise<void> {
-    const user = authService.getCurrentUser();
+  public async ensureAuthoritativeData(): Promise<void> {
+    if (this.authoritativeLoaded && (this.isServerConfirmed || this.clientsLoaded)) return;
+    await this.syncAllFromFirestore();
+  }
 
-    // 1. Public collections readable by everyone (forms, workflows, app settings)
-    const tasks: Promise<any>[] = [
+  public async ensureSubmissionsLoaded(force: boolean = false): Promise<void> {
+    const TTL_MS = 60_000;
+    if (!force && this.submissionsStatus === 'loaded' && Date.now() - this.lastSubmissionsSyncAt < TTL_MS) return;
+    if (!force && this.submissionsStatus === 'loaded' && this.lastSubmissionsSyncAt > 0) return;
+    if (this.inFlightSubmissionsPromise) return this.inFlightSubmissionsPromise;
+
+    this.inFlightSubmissionsPromise = this.syncAssessmentResponsesFromFirestore()
+      .then(() => {
+        if (this.submissionsStatus === 'loaded') {
+          this.lastSubmissionsSyncAt = Date.now();
+        }
+      })
+      .finally(() => {
+        this.inFlightSubmissionsPromise = null;
+      });
+    return this.inFlightSubmissionsPromise;
+  }
+
+  public async retrySubmissionsSync(): Promise<void> {
+    this.submissionsError = null;
+    await this.ensureSubmissionsLoaded(true);
+  }
+
+  public async ensureAssignmentsLoaded(force: boolean = false): Promise<void> {
+    if (!force && this.assignmentsStatus === 'loaded') return;
+    if (this.inFlightAssignmentsPromise) return this.inFlightAssignmentsPromise;
+
+    this.inFlightAssignmentsPromise = this.syncAssignmentsFromFirestore()
+      .then(() => {
+        if (this.assignmentsStatus === 'loaded') {
+          this.lastAssignmentsSyncAt = Date.now();
+        }
+      })
+      .finally(() => {
+        this.inFlightAssignmentsPromise = null;
+      });
+    return this.inFlightAssignmentsPromise;
+  }
+
+  public async ensureNotificationsLoaded(force: boolean = false): Promise<void> {
+    if (!force && this.notificationsStatus === 'loaded') return;
+    if (this.inFlightNotificationsPromise) return this.inFlightNotificationsPromise;
+
+    this.inFlightNotificationsPromise = this.syncNotificationsFromFirestore()
+      .then(() => {
+        if (this.notificationsStatus === 'loaded') {
+          this.lastNotificationsSyncAt = Date.now();
+        }
+      })
+      .finally(() => {
+        this.inFlightNotificationsPromise = null;
+      });
+    return this.inFlightNotificationsPromise;
+  }
+
+  public async ensureAllCaseNotesLoaded(force: boolean = false): Promise<void> {
+    if (!db || !isFirebaseConfigured) return;
+    const user = authService.getCurrentUser();
+    if (!user || (user.role !== 'Super Admin' && user.role !== 'Staff')) return;
+    if (!force && this.allCaseNotesStatus === 'loaded') return;
+    if (this.inFlightAllCaseNotesPromise) return this.inFlightAllCaseNotesPromise;
+
+    this.inFlightAllCaseNotesPromise = (async () => {
+      this.allCaseNotesStatus = 'loading';
+      try {
+        const snap = await withFirestoreRetry(
+          'allCaseNotesSync',
+          () => getDocs(collection(db!, 'caseNotes')),
+          { path: 'caseNotes', operationType: OperationType.LIST }
+        );
+        const noteMap = new Map<string, CaseNote>();
+        for (const n of this.caseNotes) noteMap.set(n.id, n);
+        snap.forEach((docSnap) => {
+          const data = docSnap.data() as CaseNote;
+          if (data && data.clientId) {
+            noteMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
+          }
+        });
+        this.caseNotes = Array.from(noteMap.values()).sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+        this.allCaseNotesStatus = 'loaded';
+        this.notify();
+      } catch (err: any) {
+        this.allCaseNotesStatus = 'error';
+        console.warn('[DataService] All caseNotes fetch notice:', err?.message || err);
+      }
+    })().finally(() => {
+      this.inFlightAllCaseNotesPromise = null;
+    });
+    return this.inFlightAllCaseNotesPromise;
+  }
+
+  /**
+   * Deduplicated, scoped on-demand retrieval of clinical detail records (assessmentResponses,
+   * caseNotes, and counsellorAssignments) for a single client profile.
+   */
+  public async fetchClientDetailBundle(clientId: string, force: boolean = false): Promise<void> {
+    if (!db || !isFirebaseConfigured || !clientId) return;
+    const user = authService.getCurrentUser();
+    if (!user) return;
+    if (!force && this.clientDetailLoadedIds.has(clientId)) return;
+
+    const existing = this.inFlightClientDetailBundles.get(clientId);
+    if (existing) return existing;
+
+    const run = (async () => {
+      perfMonitor.start('clientDetailFetch');
+      const isAnalystOrClient = user.role === 'Analyst' || user.role === 'Analyst / Viewer' || user.role === 'Client';
+
+      const subsPromise = withFirestoreRetry(
+        'clientSubmissionsFetch',
+        () => getDocs(query(collection(db!, 'assessmentResponses'), where('clientId', '==', clientId))),
+        { path: `assessmentResponses?clientId=${clientId}`, operationType: OperationType.LIST }
+      );
+
+      const notesPromise = !isAnalystOrClient
+        ? withFirestoreRetry(
+            'clientCaseNotesFetch',
+            () => getDocs(query(collection(db!, 'caseNotes'), where('clientId', '==', clientId))),
+            { path: `caseNotes?clientId=${clientId}`, operationType: OperationType.LIST }
+          )
+        : Promise.resolve(null);
+
+      const asgnPromise =
+        user.role === 'Super Admin' || user.role === 'Staff'
+          ? withFirestoreRetry(
+              'clientAssignmentsFetch',
+              () => getDocs(query(collection(db!, 'counsellorAssignments'), where('clientId', '==', clientId))),
+              { path: `counsellorAssignments?clientId=${clientId}`, operationType: OperationType.LIST }
+            )
+          : Promise.resolve(null);
+
+      const [subsRes, notesRes, asgnRes] = await Promise.allSettled([subsPromise, notesPromise, asgnPromise]);
+
+      const clientObj = this.clients.find((c) => c.id === clientId);
+      const fallbackName = clientObj
+        ? clientObj.fullName || `${clientObj.firstName} ${clientObj.lastName}`.trim()
+        : 'Client';
+
+      if (subsRes.status === 'fulfilled' && subsRes.value) {
+        const fetchedSubs: AssessmentSubmission[] = [];
+        subsRes.value.forEach((docSnap) => {
+          const data = docSnap.data();
+          if (data && data.clientId) {
+            fetchedSubs.push(this.mapAssessmentDoc(docSnap.id, data, fallbackName));
+          }
+        });
+        if (fetchedSubs.length > 0) {
+          this.mergeFirestoreSubmissions(fetchedSubs, false);
+        }
+      }
+
+      if (notesRes.status === 'fulfilled' && notesRes.value) {
+        const noteMap = new Map<string, CaseNote>();
+        for (const n of this.caseNotes) noteMap.set(n.id, n);
+        notesRes.value.forEach((docSnap) => {
+          const data = docSnap.data() as CaseNote;
+          if (data && data.clientId) {
+            noteMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
+          }
+        });
+        this.caseNotes = Array.from(noteMap.values()).sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+      }
+
+      if (asgnRes.status === 'fulfilled' && asgnRes.value) {
+        const asgnMap = new Map<string, CounsellorAssignmentHistory>();
+        for (const a of this.counsellorAssignments) asgnMap.set(a.id, a);
+        asgnRes.value.forEach((docSnap) => {
+          const data = docSnap.data() as CounsellorAssignmentHistory;
+          if (data && data.clientId) {
+            asgnMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
+          }
+        });
+        this.counsellorAssignments = Array.from(asgnMap.values()).sort(
+          (a, b) => new Date(b.changedAt).getTime() - new Date(a.changedAt).getTime()
+        );
+      }
+
+      this.clientDetailLoadedIds.add(clientId);
+      const dur = perfMonitor.end('clientDetailFetch', { clientId });
+      monitoringService.recordSlowOperation('dataService.fetchClientDetailBundle', dur);
+      this.notify();
+    })().finally(() => {
+      this.inFlightClientDetailBundles.delete(clientId);
+    });
+
+    this.inFlightClientDetailBundles.set(clientId, run);
+    return run;
+  }
+
+  private async syncPublicSchemasFromFirestore(): Promise<void> {
+    await Promise.allSettled([
       this.syncFormsAndWorkflowsFromFirestore(),
       this.syncSettingsFromFirestore(),
-    ];
+    ]);
+  }
 
-    if (!user) {
-      await Promise.allSettled(tasks);
-      return;
+  /**
+   * Layered authoritative sync for Cloud Firestore collections based on authenticated role.
+   * Only fetches core directory/caseload collections at login; secondary domains (all submissions,
+   * assignment history, global notifications, case notes) load lazily on demand.
+   */
+  public async syncAllFromFirestore(): Promise<void> {
+    if (this.inFlightSyncPromise) {
+      return this.inFlightSyncPromise;
     }
 
-    const isSuperAdminUser =
-      user.role === 'Super Admin' ||
-      ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org', 'stevobenjo@gmail.com'].includes(
-        user.email?.toLowerCase() || ''
-      );
+    const gen = this.syncGeneration;
+    const run = async () => {
+      const user = authService.getCurrentUser();
+      await this.syncPublicSchemasFromFirestore();
 
-    if (isSuperAdminUser) {
-      // Super Admin: full access to all collections
-      tasks.push(
-        this.syncClientsFromFirestore(),
-        this.syncStaffFromFirestore(),
-        this.syncAssessmentResponsesFromFirestore(),
-        this.syncAssignmentsFromFirestore(),
-        this.syncNotificationsFromFirestore()
-      );
-    } else if (
-      user.role === 'Counsellor' ||
-      user.role === 'Staff' ||
-      user.role === 'Analyst / Viewer' ||
-      user.role === 'Analyst'
-    ) {
-      // Staff / Counsellors: sync staff, assigned clients, responses, assignments, and notifications
-      tasks.push(
-        this.syncClientsFromFirestore(),
-        this.syncStaffFromFirestore(),
-        this.syncAssessmentResponsesFromFirestore(),
-        this.syncAssignmentsFromFirestore(),
-        this.syncNotificationsFromFirestore()
-      );
-    } else if (user.role === 'Client') {
-      // Client: ONLY sync their own client record and their own responses
-      tasks.push(
-        this.syncClientsFromFirestore(),
-        this.syncAssessmentResponsesFromFirestore()
-      );
-    }
+      if (!user || gen !== this.syncGeneration) {
+        return;
+      }
 
-    await Promise.allSettled(tasks);
+      const cleanEmail = (user.email || '').toLowerCase().trim();
+      const isSuperAdminUser =
+        user.role === 'Super Admin' ||
+        ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org', 'stevobenjo@gmail.com'].includes(cleanEmail);
+
+      if (isSuperAdminUser || user.role === 'Analyst / Viewer' || user.role === 'Analyst' || user.role === 'Staff') {
+        this.activeSyncUserKey = `${user.id}:${user.role}`;
+        await Promise.allSettled([
+          this.syncStaffFromFirestore(),
+          this.syncClientsFromFirestore(),
+        ]);
+      } else if (user.role === 'Counsellor') {
+        this.activeSyncUserKey = `${user.id}:${user.role}`;
+        await Promise.allSettled([
+          this.syncStaffFromFirestore(),
+          this.syncClientsFromFirestore(),
+        ]);
+        if (gen !== this.syncGeneration) return;
+        this.syncNotificationsFromFirestore().catch(() => {});
+      } else if (user.role === 'Client') {
+        this.activeSyncUserKey = `${user.id}:${user.role}`;
+        await Promise.allSettled([
+          this.syncClientsFromFirestore(),
+          this.ensureSubmissionsLoaded(),
+        ]);
+      }
+    };
+
+    this.inFlightSyncPromise = run().finally(() => {
+      this.inFlightSyncPromise = null;
+    });
+    return this.inFlightSyncPromise;
   }
 
   /**
    * Authoritative real-time retrieval of global settings (e.g. assessmentAccessMode) from Cloud Firestore
+   * Single onSnapshot listener avoids duplicate getDoc + onSnapshot read.
    */
   public async syncSettingsFromFirestore(): Promise<void> {
     if (!db || !isFirebaseConfigured) return;
+    if (this.firestoreSettingsUnsubscribe) return;
     try {
-      const snap = await getDoc(doc(db, 'settings', 'app'));
-      if (snap.exists()) {
-        const data = snap.data();
-        if (data && (data.assessmentAccessMode === 'scheduled' || data.assessmentAccessMode === 'testing')) {
-          this.assessmentAccessMode = data.assessmentAccessMode;
-        }
-      }
-
-      if (this.firestoreSettingsUnsubscribe) {
-        this.firestoreSettingsUnsubscribe();
-      }
       this.firestoreSettingsUnsubscribe = onSnapshot(
         doc(db, 'settings', 'app'),
         (docSnap) => {
@@ -268,7 +805,7 @@ class DataService {
               const changed = this.assessmentAccessMode !== data.assessmentAccessMode;
               this.assessmentAccessMode = data.assessmentAccessMode;
               if (changed) {
-                this.saveToStorage();
+                this.saveToStorage([STORAGE_KEYS.SETTINGS]);
                 this.notify();
               }
             }
@@ -378,13 +915,42 @@ class DataService {
   /**
    * Atomically reconciles the canonical 6-stage clinical pathway in Cloud Firestore
    */
-  public async reconcileCanonicalWorkflowIfSuperAdmin(): Promise<{ success: boolean; error?: string }> {
+  public async reconcileCanonicalWorkflowIfSuperAdmin(force: boolean = true): Promise<{ success: boolean; error?: string }> {
     const user = authService.getCurrentUser();
     if (!user || user.role !== 'Super Admin') {
       return { success: false, error: 'Unauthorized: Super Admin required' };
     }
     if (!db || !isFirebaseConfigured) {
       return { success: false, error: 'Firestore not configured' };
+    }
+
+    const canonicalIds = [
+      'stage-assessment-1',
+      'stage-assessment-2',
+      'stage-assessment-3',
+      'stage-assessment-4',
+      'stage-assessment-5',
+      'stage-feedback',
+    ];
+    const legacyStageIds = [
+      'stage-initial',
+      'stage-followup-1',
+      'stage-followup-2',
+      'stage-recovery',
+      'stage-final',
+    ];
+
+    // Skip unnecessary batch writes on normal Super Admin logins when workflow state is already canonical
+    if (!force && this.workflows.length > 0) {
+      const hasAllCanonical = canonicalIds.every((id) =>
+        this.workflows.some((w) => w.id === id && w.isActive !== false)
+      );
+      const hasActiveLegacy = this.workflows.some(
+        (w) => legacyStageIds.includes(w.id) && (w.isActive !== false || w.isLegacy !== true)
+      );
+      if (hasAllCanonical && !hasActiveLegacy) {
+        return { success: true };
+      }
     }
 
     try {
@@ -461,7 +1027,6 @@ class DataService {
       ];
 
       for (const st of canonicalStages) {
-        // Preserve any custom delay if already configured by admin
         const existing = this.workflows.find((w) => w.id === st.id);
         if (existing && typeof existing.delayDaysFromPrevious === 'number') {
           st.delayDaysFromPrevious = existing.delayDaysFromPrevious;
@@ -470,13 +1035,6 @@ class DataService {
       }
 
       // 2. Mark legacy old 5-stage workflow records inactive
-      const legacyStageIds = [
-        'stage-initial',
-        'stage-followup-1',
-        'stage-followup-2',
-        'stage-recovery',
-        'stage-final',
-      ];
       for (const legId of legacyStageIds) {
         batch.set(doc(db, 'workflows', legId), { isActive: false, isLegacy: true }, { merge: true });
       }
@@ -493,8 +1051,6 @@ class DataService {
       await batch.commit();
       console.log('[Firestore] Canonical 6-stage clinical pathway atomically reconciled in Firestore.');
 
-      // Refresh workflows
-      await this.syncFormsAndWorkflowsFromFirestore();
       this.logAudit(
         'RECONCILE_WORKFLOW',
         'Workflow',
@@ -519,7 +1075,6 @@ class DataService {
 
     const user = authService.getCurrentUser();
     if (!user) {
-      // Clients collection is protected by firestore.rules; await valid authentication
       return;
     }
 
@@ -529,100 +1084,217 @@ class DataService {
       if (clientAuthUid) {
         await this.getClientByAuthUid(clientAuthUid);
       }
+      this.clientsLoaded = true;
+      this.authoritativeLoaded = true;
+      this.isServerConfirmed = true;
+      this.syncStatus = 'synced';
+      this.lastSyncTime = new Date();
+      this.notify();
       return;
     }
 
     if (user.role === 'Counsellor') {
+      // Tear down previous counsellor snapshot listeners before re-attaching
+      this.firestoreCounsellorClientsUnsubs.forEach((u) => {
+        try { u(); } catch {}
+      });
+      this.firestoreCounsellorClientsUnsubs = [];
+
+      const staffMember = this.staff.find(
+        (s) => s.authUid === user.id || s.id === user.id
+      );
+      const staffId = staffMember?.id;
+
+      const clientsByIdSource = new Map<string, Client>();
+      const clientsByAuthUidSource = new Map<string, Client>();
+      const clientsByStaffIdSource = new Map<string, Client>();
+
+      let idSnapReady = false;
+      let authUidSnapReady = false;
+      let staffIdReady = !(staffId && staffId !== user.id);
+      let initialResolved = false;
+
+      let resolveInitialPromise!: () => void;
+      const initialDone = new Promise<void>((resolve) => {
+        resolveInitialPromise = resolve;
+      });
+      const fallbackTimer = setTimeout(() => {
+        if (!initialResolved) {
+          initialResolved = true;
+          this.clientsLoaded = true;
+          this.authoritativeLoaded = true;
+          resolveInitialPromise();
+        }
+      }, 6000);
+
+      const belongsToThisCounsellor = (c: Client): boolean => {
+        const assignedUid = (c.assignedCounsellorAuthUid || '').trim();
+        if (assignedUid) {
+          return assignedUid === user.id;
+        }
+        const assignedId = (c.assignedCounsellorId || '').trim();
+        return assignedId === user.id || Boolean(staffId && assignedId === staffId);
+      };
+
+      const recomputeCounsellorCaseload = (triggerResponsesRefresh: boolean) => {
+        const merged = new Map<string, Client>();
+        clientsByStaffIdSource.forEach((c, id) => {
+          if (belongsToThisCounsellor(c)) merged.set(id, c);
+        });
+        clientsByAuthUidSource.forEach((c, id) => {
+          if (belongsToThisCounsellor(c)) merged.set(id, c);
+        });
+        clientsByIdSource.forEach((c, id) => {
+          if (belongsToThisCounsellor(c)) merged.set(id, c);
+        });
+
+        const prevIds = new Set(this.clients.map((c) => c.id));
+        const nextList = Array.from(merged.values());
+        const hasNewClientIds = nextList.some((c) => !prevIds.has(c.id));
+        const allReady = idSnapReady && authUidSnapReady && staffIdReady;
+        const fp = nextList
+          .map((c) => `${c.id}:${c.status}:${c.assignedCounsellorId || ''}:${c.assignedCounsellorAuthUid || ''}:${c.lastActivityDate || ''}`)
+          .sort()
+          .join('|');
+
+        const changed = fp !== this.lastClientsFingerprint || (allReady && !this.isServerConfirmed);
+
+        if (allReady) {
+          this.clientsLoaded = true;
+          this.authoritativeLoaded = true;
+          this.isServerConfirmed = true;
+          this.syncStatus = 'synced';
+          this.lastSyncTime = new Date();
+          this.syncError = null;
+          if (!initialResolved) {
+            initialResolved = true;
+            clearTimeout(fallbackTimer);
+            resolveInitialPromise();
+          }
+        }
+
+        if (changed) {
+          this.lastClientsFingerprint = fp;
+          this.mergeFirestoreClients(nextList, false);
+          this.notify();
+        }
+
+        if (triggerResponsesRefresh && hasNewClientIds && initialResolved) {
+          this.ensureSubmissionsLoaded(true).catch(() => {});
+        }
+      };
+
       try {
-        const firestoreClientsMap = new Map<string, Client>();
-        const userEmail = (user.email || '').toLowerCase().trim();
-        const staffMember = this.staff.find(
-          (s) => s.authUid === user.id || s.id === user.id || (userEmail && s.email?.toLowerCase() === userEmail)
-        );
-        const staffId = staffMember?.id;
-        const counsellorName = user.name || staffMember?.name;
-
-        // Execute queries concurrently in parallel rather than sequentially
-        const queryPromises: Promise<any>[] = [];
-
-        // Query 1: by assignedCounsellorId == user.id (Auth UID)
+        // Real-time Listener 1: assignedCounsellorId == user.id (Auth UID)
         const qId = query(collection(db, 'clients'), where('assignedCounsellorId', '==', user.id));
-        queryPromises.push(
-          getDocs(qId).then((snapId) => {
-            snapId.forEach((docSnap) => {
+        const unsubId = onSnapshot(
+          qId,
+          (snap) => {
+            clientsByIdSource.clear();
+            snap.forEach((docSnap) => {
               const data = docSnap.data() as Client;
-              if (data && data.id) {
-                firestoreClientsMap.set(data.id, { ...data, isDemo: Boolean(data.isDemo) });
+              if (data && (data.id || docSnap.id)) {
+                const cId = data.id || docSnap.id;
+                clientsByIdSource.set(cId, normalizeClientRecord({ ...data, id: cId }));
               }
             });
-          }).catch((e) => console.warn('[DataService] Counsellor query by assignedCounsellorId notice:', e?.message || e))
+            idSnapReady = true;
+            recomputeCounsellorCaseload(true);
+          },
+          (e) => {
+            console.warn('[DataService] Counsellor live assignedCounsellorId listener notice:', e?.message || e);
+            idSnapReady = true;
+            recomputeCounsellorCaseload(false);
+          }
         );
+        this.firestoreCounsellorClientsUnsubs.push(unsubId);
 
-        // Query 2: by assignedCounsellorName == counsellorName
-        if (counsellorName) {
-          const qName = query(collection(db, 'clients'), where('assignedCounsellorName', '==', counsellorName));
-          queryPromises.push(
-            getDocs(qName).then((snapName) => {
-              snapName.forEach((docSnap) => {
-                const data = docSnap.data() as Client;
-                if (data && data.id) {
-                  firestoreClientsMap.set(data.id, { ...data, isDemo: Boolean(data.isDemo) });
-                }
-              });
-            }).catch((e) => console.warn('[DataService] Counsellor query by assignedCounsellorName notice:', e?.message || e))
-          );
-        }
+        // Real-time Listener 1b: assignedCounsellorAuthUid == user.id (canonical UID linkage)
+        const qAuthUid = query(collection(db, 'clients'), where('assignedCounsellorAuthUid', '==', user.id));
+        const unsubAuthUid = onSnapshot(
+          qAuthUid,
+          (snap) => {
+            clientsByAuthUidSource.clear();
+            snap.forEach((docSnap) => {
+              const data = docSnap.data() as Client;
+              if (data && (data.id || docSnap.id)) {
+                const cId = data.id || docSnap.id;
+                clientsByAuthUidSource.set(cId, normalizeClientRecord({ ...data, id: cId }));
+              }
+            });
+            authUidSnapReady = true;
+            recomputeCounsellorCaseload(true);
+          },
+          (e) => {
+            console.warn('[DataService] Counsellor live assignedCounsellorAuthUid listener notice:', e?.message || e);
+            authUidSnapReady = true;
+            recomputeCounsellorCaseload(false);
+          }
+        );
+        this.firestoreCounsellorClientsUnsubs.push(unsubAuthUid);
 
-        // Query 3: by assignedCounsellorId == staffId if distinct from user.id
+        // Real-time Listener 2 (legacy compatibility): assignedCounsellorId == verified /staff/{staffId}
+        // Authorized strictly by Firestore rules verifying /staff/{staffId}.authUid == request.auth.uid
         if (staffId && staffId !== user.id) {
-          const qStaffId = query(collection(db, 'clients'), where('assignedCounsellorId', '==', staffId));
-          queryPromises.push(
-            getDocs(qStaffId).then((snapStaffId) => {
-              snapStaffId.forEach((docSnap) => {
+          const qStaff = query(collection(db, 'clients'), where('assignedCounsellorId', '==', staffId));
+          const unsubStaff = onSnapshot(
+            qStaff,
+            (snapStaff) => {
+              clientsByStaffIdSource.clear();
+              snapStaff.forEach((docSnap) => {
                 const data = docSnap.data() as Client;
-                if (data && data.id) {
-                  firestoreClientsMap.set(data.id, { ...data, isDemo: Boolean(data.isDemo) });
+                if (data && (data.id || docSnap.id)) {
+                  const cId = data.id || docSnap.id;
+                  clientsByStaffIdSource.set(cId, normalizeClientRecord({ ...data, id: cId }));
                 }
               });
-            }).catch(() => {})
+              staffIdReady = true;
+              recomputeCounsellorCaseload(true);
+            },
+            (e) => {
+              console.warn('[DataService] Counsellor legacy staffId listener notice:', e?.message || e);
+              staffIdReady = true;
+              recomputeCounsellorCaseload(false);
+            }
           );
+          this.firestoreCounsellorClientsUnsubs.push(unsubStaff);
         }
 
-        await Promise.allSettled(queryPromises);
-
-        const firestoreClients = Array.from(firestoreClientsMap.values());
-        this.mergeFirestoreClients(firestoreClients);
+        this.firestoreSyncActive = true;
+        await initialDone;
       } catch (err: any) {
         console.warn('[DataService] Counsellor clients sync notice:', err?.message || err);
-      } finally {
+        this.syncStatus = 'error';
+        this.syncError = err?.message || 'Unable to load counsellor caseload.';
+        this.clientsLoaded = true;
         this.authoritativeLoaded = true;
-        this.saveToStorage();
+        clearTimeout(fallbackTimer);
         this.notify();
       }
       return;
     }
 
-    // Super Admin: authoritative retrieval of all clients with real-time listener (avoids redundant duplicate reads)
+    // Super Admin & Analyst: single authoritative real-time listener on clients
     try {
       const clientsCol = collection(db, 'clients');
 
-      // Refresh real-time snapshot listener (single authoritative read path)
       if (this.firestoreClientsUnsubscribe) {
         this.firestoreClientsUnsubscribe();
         this.firestoreClientsUnsubscribe = null;
       }
 
-      // Start offline fallback timer in case server handshake is delayed
       if (this.offlineFallbackTimeout) clearTimeout(this.offlineFallbackTimeout);
       this.offlineFallbackTimeout = setTimeout(() => {
         if (!this.isServerConfirmed && this.clients.length > 0) {
-          console.warn('[DataService] Server handshake delayed. Operating in offline/cached mode with stale status.');
+          console.warn('[DataService] Server handshake delayed. Operating in cached mode with stale status.');
+          this.clientsLoaded = true;
           this.authoritativeLoaded = true;
           this.syncStatus = 'stale';
           this.notify();
         }
       }, 3500);
 
+      perfMonitor.start('clientsSync');
       this.firestoreClientsUnsubscribe = onSnapshot(
         clientsCol,
         { includeMetadataChanges: true },
@@ -645,37 +1317,52 @@ class DataService {
             return timeB - timeA;
           });
 
-          // Prevent partial or small cached sets (e.g. 4 clients) from masquerading as authoritative
+          const fp = `${sorted.length}:${sorted[0]?.id || ''}:${sorted
+            .map((c) => `${c.id}:${c.status}:${c.assignedCounsellorId || ''}:${c.lastActivityDate || ''}`)
+            .join(',')}`;
+
           if (isFromCache && !this.isServerConfirmed) {
-            if (sorted.length >= 50) {
+            this.syncStatus = 'syncing';
+            if (sorted.length > 0 && fp !== this.lastClientsFingerprint) {
+              this.lastClientsFingerprint = fp;
               this.clients = sorted;
+              this.invalidateClientsCache();
+              this.clientsLoaded = true;
               this.authoritativeLoaded = true;
-              this.syncStatus = 'syncing';
-            } else {
-              // Staging only - do not mark authoritativeLoaded so loading spinner prevents flashing '4'
-              this.syncStatus = 'syncing';
+              this.notify();
             }
           } else {
-            // Server confirmed snapshot (or local write after server confirmation)
             if (this.offlineFallbackTimeout) {
               clearTimeout(this.offlineFallbackTimeout);
               this.offlineFallbackTimeout = null;
             }
+            const firstServerConfirm = !this.isServerConfirmed;
+            if (firstServerConfirm) {
+              const dur = perfMonitor.end('clientsSync', { count: sorted.length });
+              monitoringService.recordSlowOperation('dataService.clientsSync', dur);
+            }
+            const dataChanged = fp !== this.lastClientsFingerprint || firstServerConfirm || this.syncStatus !== 'synced';
             this.isServerConfirmed = true;
-            this.clients = sorted;
-            this.authoritativeLoaded = true;
             this.syncStatus = 'synced';
             this.lastSyncTime = new Date();
             this.syncError = null;
+            if (dataChanged) {
+              this.lastClientsFingerprint = fp;
+              this.clients = sorted;
+              this.invalidateClientsCache();
+              this.clientsLoaded = true;
+              this.authoritativeLoaded = true;
+              this.notify();
+            }
           }
-
-          this.saveToStorage();
-          this.notify();
         },
         (err) => {
+          perfMonitor.end('clientsSync', { status: 'error' });
+          monitoringService.handleFirestoreError(err, OperationType.LIST, 'clients', false);
           console.warn('[DataService] Firestore real-time clients listener warning:', err?.message || err);
           this.syncStatus = 'error';
           this.syncError = err?.message || 'Firestore connection error';
+          this.clientsLoaded = true;
           if (this.clients.length > 0) {
             this.authoritativeLoaded = true;
           }
@@ -684,18 +1371,32 @@ class DataService {
       );
       this.firestoreSyncActive = true;
     } catch (err: any) {
+      perfMonitor.end('clientsSync', { status: 'error' });
+      monitoringService.handleFirestoreError(err, OperationType.LIST, 'clients', false);
       console.warn('[DataService] Firestore clients sync notice:', err?.message || err);
       this.syncStatus = 'error';
       this.syncError = err?.message || 'Sync initialization error';
+      this.clientsLoaded = true;
+      this.notify();
     }
   }
 
   /**
    * Authoritative synchronization of staff and counsellors from Cloud Firestore
+   * Includes in-flight promise deduplication and 30s TTL freshness guard.
    */
-  public async syncStaffFromFirestore(): Promise<void> {
+  public async syncStaffFromFirestore(force: boolean = false): Promise<void> {
     if (!db || !isFirebaseConfigured) return;
+    const STAFF_TTL_MS = 30_000;
+    if (!force && this.staffLoaded && this.staff.length > 0 && Date.now() - this.lastStaffSyncAt < STAFF_TTL_MS) {
+      return;
+    }
+    if (this.inFlightStaffPromise) {
+      return this.inFlightStaffPromise;
+    }
+
     const user = authService.getCurrentUser();
+    const userEmailLower = (user?.email || '').toLowerCase();
     const isStaffUser =
       user &&
       (user.role === 'Super Admin' ||
@@ -703,31 +1404,43 @@ class DataService {
         user.role === 'Staff' ||
         user.role === 'Analyst' ||
         user.role === 'Analyst / Viewer' ||
-        ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org', 'stevobenjo@gmail.com'].includes(
-          user.email?.toLowerCase() || ''
-        ));
+        ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org', 'stevobenjo@gmail.com'].includes(userEmailLower));
     if (!isStaffUser) return;
 
-    try {
-      const snap = await getDocs(collection(db, 'staff'));
-      const firestoreStaff: StaffUser[] = [];
-      snap.forEach((docSnap) => {
-        const data = docSnap.data() as StaffUser;
-        if (data && data.name && data.role) {
-          firestoreStaff.push({
-            ...data,
-            id: data.id || docSnap.id,
-            active: data.active !== false && data.status !== 'Deactivated',
-            status: data.status || (data.active !== false ? 'Active' : 'Deactivated'),
+    this.inFlightStaffPromise = (async () => {
+      perfMonitor.start('staffSync');
+      try {
+        const staffSnapPromise = withFirestoreRetry(
+          'staffSync',
+          () => getDocs(collection(db!, 'staff')),
+          { path: 'staff', operationType: OperationType.LIST }
+        );
+        const usersSnapPromise =
+          user.role === 'Super Admin'
+            ? withFirestoreRetry('usersSync', () => getDocs(collection(db!, 'users')), {
+                path: 'users',
+                operationType: OperationType.LIST,
+              })
+            : Promise.resolve(null);
+        const [staffRes, usersRes] = await Promise.allSettled([staffSnapPromise, usersSnapPromise]);
+
+        const firestoreStaff: StaffUser[] = [];
+        if (staffRes.status === 'fulfilled') {
+          staffRes.value.forEach((docSnap) => {
+            const data = docSnap.data() as StaffUser;
+            if (data && data.name && data.role) {
+              firestoreStaff.push({
+                ...data,
+                id: data.id || docSnap.id,
+                active: data.active !== false && data.status !== 'Deactivated' && data.status !== 'Removed',
+                status: data.status || (data.active !== false ? 'Active' : 'Deactivated'),
+              });
+            }
           });
         }
-      });
 
-      // Reconcile users collection documents only for Super Admin
-      if (user.role === 'Super Admin') {
-        try {
-          const usersSnap = await getDocs(collection(db, 'users'));
-          usersSnap.forEach((docSnap) => {
+        if (user.role === 'Super Admin' && usersRes.status === 'fulfilled' && usersRes.value) {
+          usersRes.value.forEach((docSnap) => {
             const u = docSnap.data();
             if (u && u.role && u.role !== 'Client') {
               const uEmail = (u.email || '').toLowerCase().trim();
@@ -742,40 +1455,50 @@ class DataService {
                 return;
               }
               const existing = firestoreStaff.find(
-                (s) => s.authUid === docSnap.id || (u.email && s.email?.toLowerCase() === u.email?.toLowerCase())
+                (s) => s.authUid === docSnap.id || (uEmail && (s.email || '').toLowerCase() === uEmail)
               );
               if (existing) {
                 existing.authUid = docSnap.id;
                 if (u.name) existing.name = u.name;
                 if (u.email) existing.email = u.email;
                 if (u.role) existing.role = u.role;
+                if (u.country && !existing.country) existing.country = u.country;
                 if (u.status) existing.status = u.status;
-                if (u.active !== undefined) existing.active = u.active !== false && u.status !== 'Deactivated';
+                if (u.active !== undefined) {
+                  existing.active = u.active !== false && u.status !== 'Deactivated' && u.status !== 'Removed';
+                }
               } else if (u.name && u.email) {
                 firestoreStaff.push({
                   id: `user-${docSnap.id.substring(0, 10)}`,
                   authUid: docSnap.id,
                   name: u.name,
                   email: u.email,
+                  ...(u.country ? { country: u.country } : {}),
                   role: u.role,
                   assignedClientsCount: 0,
-                  active: u.active !== false && u.status !== 'Deactivated',
+                  active: u.active !== false && u.status !== 'Deactivated' && u.status !== 'Removed',
                   status: u.status || (u.active !== false ? 'Active' : 'Deactivated'),
                 });
               }
             }
           });
-        } catch (uErr) {
-          console.warn('[DataService] Firestore users sync notice:', uErr);
         }
-      }
 
-      if (firestoreStaff.length > 0) {
-        this.mergeFirestoreStaff(firestoreStaff);
+        if (firestoreStaff.length > 0) {
+          this.mergeFirestoreStaff(firestoreStaff);
+        }
+        this.staffLoaded = true;
+        this.lastStaffSyncAt = Date.now();
+        perfMonitor.end('staffSync', { count: firestoreStaff.length });
+      } catch (err: any) {
+        perfMonitor.end('staffSync', { status: 'error' });
+        console.warn('[DataService] Firestore staff sync notice:', err?.message || err);
+        this.staffLoaded = true;
       }
-    } catch (err: any) {
-      console.warn('[DataService] Firestore staff sync notice:', err?.message || err);
-    }
+    })().finally(() => {
+      this.inFlightStaffPromise = null;
+    });
+    return this.inFlightStaffPromise;
   }
 
   private mergeFirestoreStaff(firestoreStaff: StaffUser[]): void {
@@ -788,17 +1511,17 @@ class DataService {
 
     const staffMap = new Map<string, StaffUser>();
 
-    // 1. Authoritative Firestore staff first
     for (const fs of firestoreStaff) {
-      if (decommissionedStaffIds.has(fs.id) || decommissionedEmails.has(fs.email?.toLowerCase())) {
+      const fsEmail = (fs.email || '').toLowerCase().trim();
+      if (decommissionedStaffIds.has(fs.id) || decommissionedEmails.has(fsEmail)) {
         continue;
       }
       staffMap.set(fs.id, fs);
     }
 
-    // 2. Only preserve non-decommissioned local staff (e.g. bootstrap Super Admins)
     for (const s of this.staff) {
-      if (decommissionedStaffIds.has(s.id) || decommissionedEmails.has(s.email?.toLowerCase())) {
+      const sEmail = (s.email || '').toLowerCase().trim();
+      if (decommissionedStaffIds.has(s.id) || decommissionedEmails.has(sEmail)) {
         continue;
       }
       if (!staffMap.has(s.id)) {
@@ -806,114 +1529,166 @@ class DataService {
       }
     }
 
-    this.staff = Array.from(staffMap.values()).filter(
-      (s) => !decommissionedStaffIds.has(s.id) && !decommissionedEmails.has(s.email?.toLowerCase())
-    );
+    this.staff = Array.from(staffMap.values()).filter((s) => {
+      const sEmail = (s.email || '').toLowerCase().trim();
+      return !decommissionedStaffIds.has(s.id) && !decommissionedEmails.has(sEmail);
+    });
     this.cleanseStaleStaff();
-    this.saveToStorage();
     this.notify();
   }
 
+  private mapAssessmentDoc(docId: string, data: any, fallbackName: string = 'Client'): AssessmentSubmission {
+    return {
+      id: data.id || docId,
+      clientId: data.clientId,
+      clientName: data.clientName || fallbackName,
+      formId: data.formId,
+      formName: data.formTitle || data.formName || 'Assessment',
+      stageId: data.stageId || 'stage-initial',
+      submittedAt: data.submittedAt || new Date().toISOString(),
+      answers: Array.isArray(data.answers) ? data.answers : [],
+      totalScore: typeof data.totalScore === 'number' ? data.totalScore : (typeof data.score === 'number' ? data.score : undefined),
+      section5Score: typeof data.section5Score === 'number' ? data.section5Score : undefined,
+      gpdsScore: typeof data.gpdsScore === 'number' ? data.gpdsScore : undefined,
+      scoreRiskLevel: data.scoreRiskLevel || data.severity || data.riskLevel,
+      status: data.status || 'Completed',
+      counsellorNotes: data.counsellorNotes,
+    };
+  }
+
   /**
-   * Authoritative synchronization of assessment responses from Cloud Firestore
+   * Authoritative, non-persistent on-demand synchronization of assessment responses from Cloud Firestore.
+   * Never drops authenticated session or demotes roles on secondary failure.
    */
   public async syncAssessmentResponsesFromFirestore(): Promise<void> {
     if (!db || !isFirebaseConfigured) return;
     const user = authService.getCurrentUser();
     if (!user) return;
 
+    this.submissionsStatus = 'loading';
+    this.submissionsError = null;
+    this.notify();
+    perfMonitor.start('submissionsSync');
+
     if (user.role === 'Client') {
       const clientAuthUid = auth.currentUser?.uid || user.id;
-      if (!clientAuthUid) return;
+      if (!clientAuthUid) {
+        this.submissionsStatus = 'loaded';
+        this.submissionsLoaded = true;
+        perfMonitor.end('submissionsSync', { role: 'Client', count: 0 });
+        return;
+      }
       try {
-        const q = query(collection(db, 'assessmentResponses'), where('authUid', '==', clientAuthUid));
-        const snap = await getDocs(q);
+        const snap = await withFirestoreRetry(
+          'clientSubmissionsSync',
+          () => getDocs(query(collection(db!, 'assessmentResponses'), where('authUid', '==', clientAuthUid))),
+          { path: 'assessmentResponses', operationType: OperationType.LIST }
+        );
         const firestoreSubmissions: AssessmentSubmission[] = [];
         snap.forEach((docSnap) => {
           const data = docSnap.data();
           if (data && data.clientId) {
-            firestoreSubmissions.push({
-              id: data.id || docSnap.id,
-              clientId: data.clientId,
-              clientName: data.clientName || 'Client',
-              formId: data.formId,
-              formName: data.formTitle || data.formName || 'Assessment',
-              stageId: data.stageId || 'stage-initial',
-              submittedAt: data.submittedAt || new Date().toISOString(),
-              answers: Array.isArray(data.answers) ? data.answers : [],
-              totalScore: typeof data.totalScore === 'number' ? data.totalScore : (typeof data.score === 'number' ? data.score : undefined),
-              section5Score: typeof data.section5Score === 'number' ? data.section5Score : undefined,
-              gpdsScore: typeof data.gpdsScore === 'number' ? data.gpdsScore : undefined,
-              scoreRiskLevel: data.scoreRiskLevel || data.severity || data.riskLevel,
-              status: data.status || 'Completed',
-              counsellorNotes: data.counsellorNotes,
-            });
+            firestoreSubmissions.push(this.mapAssessmentDoc(docSnap.id, data));
           }
         });
-        if (firestoreSubmissions.length > 0) {
-          this.mergeFirestoreSubmissions(firestoreSubmissions);
-        }
+        this.submissionsLoaded = true;
+        this.submissionsStatus = 'loaded';
+        this.mergeFirestoreSubmissions(firestoreSubmissions, true);
+        perfMonitor.end('submissionsSync', { role: 'Client', count: firestoreSubmissions.length });
       } catch (err: any) {
         console.warn('[DataService] Client own assessmentResponses sync notice:', err?.message || err);
+        this.submissionsStatus = 'error';
+        this.submissionsError = err?.message || 'Unable to load assessment history.';
+        perfMonitor.end('submissionsSync', { role: 'Client', status: 'error' });
+        this.notify();
       }
       return;
     }
 
     if (user.role === 'Counsellor') {
-      // Counsellor: ONLY query assessmentResponses for their assigned clients
-      // Strictly respects firestore.rules and prevents PERMISSION_DENIED
+      // Batched parallel 'in' queries (max 30 clientIds per query) replace sequential N+1 loop
       try {
         const assignedClients = this.getClients();
+        const clientById = new Map(assignedClients.map((c) => [c.id, c]));
+        const clientIds = assignedClients.map((c) => c.id).filter(Boolean);
+
+        if (clientIds.length === 0) {
+          this.submissionsLoaded = true;
+          this.submissionsStatus = 'loaded';
+          perfMonitor.end('submissionsSync', { role: 'Counsellor', count: 0 });
+          this.notify();
+          return;
+        }
+
+        const chunks: string[][] = [];
+        for (let i = 0; i < clientIds.length; i += 30) {
+          chunks.push(clientIds.slice(i, i + 30));
+        }
+
         const firestoreSubmissions: AssessmentSubmission[] = [];
+        await Promise.all(
+          chunks.map(async (chunk) => {
+            try {
+              const snap = await withFirestoreRetry(
+                'counsellorSubmissionsChunk',
+                () => getDocs(query(collection(db!, 'assessmentResponses'), where('clientId', 'in', chunk))),
+                { path: 'assessmentResponses', operationType: OperationType.LIST }
+              );
+              snap.forEach((docSnap) => {
+                const data = docSnap.data();
+                if (data && data.clientId) {
+                  const cl = clientById.get(data.clientId);
+                  const fallbackName = cl ? (cl.fullName || `${cl.firstName} ${cl.lastName}`.trim()) : 'Client';
+                  firestoreSubmissions.push(this.mapAssessmentDoc(docSnap.id, data, fallbackName));
+                }
+              });
+            } catch {
+              await Promise.allSettled(
+                chunk.map(async (cid) => {
+                  try {
+                    const snap = await getDocs(query(collection(db!, 'assessmentResponses'), where('clientId', '==', cid)));
+                    snap.forEach((docSnap) => {
+                      const data = docSnap.data();
+                      if (data && data.clientId) {
+                        const cl = clientById.get(data.clientId);
+                        const fallbackName = cl ? (cl.fullName || `${cl.firstName} ${cl.lastName}`.trim()) : 'Client';
+                        firestoreSubmissions.push(this.mapAssessmentDoc(docSnap.id, data, fallbackName));
+                      }
+                    });
+                  } catch {}
+                })
+              );
+            }
+          })
+        );
 
-        for (const client of assignedClients) {
-          if (!client.id) continue;
-          try {
-            const q = query(collection(db, 'assessmentResponses'), where('clientId', '==', client.id));
-            const snap = await getDocs(q);
-            snap.forEach((docSnap) => {
-              const data = docSnap.data();
-              if (data && data.clientId) {
-                firestoreSubmissions.push({
-                  id: data.id || docSnap.id,
-                  clientId: data.clientId,
-                  clientName: data.clientName || client.fullName || `${client.firstName} ${client.lastName}` || 'Client',
-                  formId: data.formId,
-                  formName: data.formTitle || data.formName || 'Assessment',
-                  stageId: data.stageId || 'stage-initial',
-                  submittedAt: data.submittedAt || new Date().toISOString(),
-                  answers: Array.isArray(data.answers) ? data.answers : [],
-                  totalScore: typeof data.totalScore === 'number' ? data.totalScore : (typeof data.score === 'number' ? data.score : undefined),
-                  section5Score: typeof data.section5Score === 'number' ? data.section5Score : undefined,
-                  gpdsScore: typeof data.gpdsScore === 'number' ? data.gpdsScore : undefined,
-                  scoreRiskLevel: data.scoreRiskLevel || data.severity || data.riskLevel,
-                  status: data.status || 'Completed',
-                  counsellorNotes: data.counsellorNotes,
-                });
-              }
-            });
-          } catch (cErr: any) {
-            console.warn(`[DataService] Counsellor client ${client.id} responses sync notice:`, cErr?.message || cErr);
-          }
-        }
-
-        if (firestoreSubmissions.length > 0) {
-          this.mergeFirestoreSubmissions(firestoreSubmissions);
-        }
+        this.submissionsLoaded = true;
+        this.submissionsStatus = 'loaded';
+        this.mergeFirestoreSubmissions(firestoreSubmissions, true);
+        perfMonitor.end('submissionsSync', { role: 'Counsellor', count: firestoreSubmissions.length });
       } catch (err: any) {
         console.warn('[DataService] Counsellor assessmentResponses sync notice:', err?.message || err);
+        this.submissionsStatus = 'error';
+        this.submissionsError = err?.message || 'Unable to load caseload assessments.';
+        perfMonitor.end('submissionsSync', { role: 'Counsellor', status: 'error' });
+        this.notify();
       }
       return;
     }
 
+    const userEmailLower = (user.email || '').toLowerCase();
     const isAuthorizedForGlobalSubmissions =
       user.role === 'Super Admin' ||
       user.role === 'Analyst' ||
       user.role === 'Analyst / Viewer' ||
       ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org', 'stevobenjo@gmail.com', 'harbiodunjay2027@gmail.com'].includes(
-        user.email?.toLowerCase() || ''
+        userEmailLower
       );
-    if (!isAuthorizedForGlobalSubmissions) return;
+    if (!isAuthorizedForGlobalSubmissions) {
+      this.submissionsStatus = 'loaded';
+      perfMonitor.end('submissionsSync', { status: 'skipped' });
+      return;
+    }
 
     try {
       if (this.firestoreAssessmentResponsesUnsubscribe) {
@@ -921,48 +1696,38 @@ class DataService {
         this.firestoreAssessmentResponsesUnsubscribe = null;
       }
 
-      this.firestoreAssessmentResponsesUnsubscribe = onSnapshot(
-        collection(db, 'assessmentResponses'),
-        (snapshot) => {
-          const firestoreSubmissions: AssessmentSubmission[] = [];
-          snapshot.forEach((docSnap) => {
-            const data = docSnap.data();
-            if (data && data.clientId) {
-              firestoreSubmissions.push({
-                id: data.id || docSnap.id,
-                clientId: data.clientId,
-                clientName: data.clientName || 'Client',
-                formId: data.formId,
-                formName: data.formTitle || data.formName || 'Assessment',
-                stageId: data.stageId || 'stage-initial',
-                submittedAt: data.submittedAt || new Date().toISOString(),
-                answers: Array.isArray(data.answers) ? data.answers : [],
-                totalScore: typeof data.totalScore === 'number' ? data.totalScore : (typeof data.score === 'number' ? data.score : undefined),
-                section5Score: typeof data.section5Score === 'number' ? data.section5Score : undefined,
-                gpdsScore: typeof data.gpdsScore === 'number' ? data.gpdsScore : undefined,
-                scoreRiskLevel: data.scoreRiskLevel || data.severity || data.riskLevel,
-                status: data.status || 'Completed',
-                counsellorNotes: data.counsellorNotes,
-              });
-            }
-          });
-          if (firestoreSubmissions.length > 0) {
-            this.mergeFirestoreSubmissions(firestoreSubmissions);
-            this.saveToStorage();
-            this.notify();
-          }
-        },
-        (err) => {
-          console.warn('[DataService] Firestore assessmentResponses real-time listener notice:', err?.message || err);
-        }
+      const snapshot = await withFirestoreRetry(
+        'globalSubmissionsSync',
+        () => getDocs(collection(db!, 'assessmentResponses')),
+        { path: 'assessmentResponses', operationType: OperationType.LIST, timeoutMs: 18000 }
       );
+      const firestoreSubmissions: AssessmentSubmission[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        if (data && data.clientId) {
+          firestoreSubmissions.push(this.mapAssessmentDoc(docSnap.id, data));
+        }
+      });
+      this.submissionsLoaded = true;
+      this.submissionsStatus = 'loaded';
+      this.submissionsError = null;
+      this.mergeFirestoreSubmissions(firestoreSubmissions, true);
+      perfMonitor.end('submissionsSync', { count: firestoreSubmissions.length });
     } catch (err: any) {
       console.warn('[DataService] Firestore assessmentResponses sync notice:', err?.message || err);
+      this.submissionsStatus = 'error';
+      this.submissionsError = err?.message || 'Unable to load assessment responses from Cloud Firestore.';
+      perfMonitor.end('submissionsSync', { status: 'error' });
+      this.notify();
     }
   }
 
-  private mergeFirestoreSubmissions(firestoreSubmissions: AssessmentSubmission[]): void {
-    if (!Array.isArray(firestoreSubmissions) || firestoreSubmissions.length === 0) return;
+  private mergeFirestoreSubmissions(firestoreSubmissions: AssessmentSubmission[], emitNotify: boolean = true): void {
+    if (!Array.isArray(firestoreSubmissions)) return;
+    if (firestoreSubmissions.length === 0 && this.submissions.length === 0) {
+      if (emitNotify) this.notify();
+      return;
+    }
     const subMap = new Map<string, AssessmentSubmission>();
     for (const s of this.submissions) {
       subMap.set(s.id, s);
@@ -973,8 +1738,9 @@ class DataService {
     this.submissions = Array.from(subMap.values()).sort(
       (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
     );
-    this.saveToStorage();
-    this.notify();
+    if (emitNotify) {
+      this.notify();
+    }
   }
 
   /**
@@ -985,38 +1751,51 @@ class DataService {
     const user = authService.getCurrentUser();
     if (!user) return;
 
+    this.assignmentsStatus = 'loading';
+    this.assignmentsError = null;
+
     if (user.role === 'Counsellor') {
       try {
         const asgnsMap = new Map<string, CounsellorAssignmentHistory>();
         const userEmail = (user.email || '').toLowerCase().trim();
         const staffMember = this.staff.find(
-          (s) => s.authUid === user.id || s.id === user.id || (userEmail && s.email?.toLowerCase() === userEmail)
+          (s) => s.authUid === user.id || s.id === user.id || (userEmail && (s.email || '').toLowerCase() === userEmail)
         );
         const staffId = staffMember?.id;
 
-        try {
-          const qId = query(collection(db, 'counsellorAssignments'), where('newCounsellorId', '==', user.id));
-          const snapId = await getDocs(qId);
-          snapId.forEach((docSnap) => {
-            const data = docSnap.data() as CounsellorAssignmentHistory;
-            if (data && data.clientId) asgnsMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
-          });
-        } catch (e: any) {
-          console.warn('[DataService] Counsellor assignments by user.id notice:', e?.message || e);
-        }
+        const queries: Promise<void>[] = [
+          getDocs(query(collection(db, 'counsellorAssignments'), where('newCounsellorId', '==', user.id)))
+            .then((snapId) => {
+              snapId.forEach((docSnap) => {
+                const data = docSnap.data() as CounsellorAssignmentHistory;
+                if (data && data.clientId) asgnsMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
+              });
+            })
+            .catch((e) => console.warn('[DataService] Counsellor assignments by user.id notice:', e?.message || e)),
+          getDocs(query(collection(db, 'counsellorAssignments'), where('newCounsellorAuthUid', '==', user.id)))
+            .then((snapAuthUid) => {
+              snapAuthUid.forEach((docSnap) => {
+                const data = docSnap.data() as CounsellorAssignmentHistory;
+                if (data && data.clientId) asgnsMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
+              });
+            })
+            .catch(() => {}),
+        ];
 
         if (staffId && staffId !== user.id) {
-          try {
-            const qStaff = query(collection(db, 'counsellorAssignments'), where('newCounsellorId', '==', staffId));
-            const snapStaff = await getDocs(qStaff);
-            snapStaff.forEach((docSnap) => {
-              const data = docSnap.data() as CounsellorAssignmentHistory;
-              if (data && data.clientId) asgnsMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
-            });
-          } catch {
-            // Safely ignored if rule strictly checks auth.uid
-          }
+          queries.push(
+            getDocs(query(collection(db, 'counsellorAssignments'), where('newCounsellorId', '==', staffId)))
+              .then((snapStaff) => {
+                snapStaff.forEach((docSnap) => {
+                  const data = docSnap.data() as CounsellorAssignmentHistory;
+                  if (data && data.clientId) asgnsMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
+                });
+              })
+              .catch(() => {})
+          );
         }
+
+        await Promise.allSettled(queries);
 
         const firestoreAssignments = Array.from(asgnsMap.values());
         if (firestoreAssignments.length > 0) {
@@ -1026,24 +1805,32 @@ class DataService {
           this.counsellorAssignments = Array.from(asgnMap.values()).sort(
             (a, b) => new Date(b.changedAt).getTime() - new Date(a.changedAt).getTime()
           );
-          this.saveToStorage();
-          this.notify();
         }
+        this.assignmentsStatus = 'loaded';
+        this.notify();
       } catch (err: any) {
+        this.assignmentsStatus = 'error';
+        this.assignmentsError = err?.message || 'Unable to load assignments.';
         console.warn('[DataService] Counsellor assignments sync notice:', err?.message || err);
       }
       return;
     }
 
+    const userEmailLower = (user.email || '').toLowerCase();
     const isSuperAdminUser =
       user.role === 'Super Admin' ||
-      ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org', 'stevobenjo@gmail.com'].includes(
-        user.email?.toLowerCase() || ''
-      );
-    if (!isSuperAdminUser) return;
+      ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org', 'stevobenjo@gmail.com'].includes(userEmailLower);
+    if (!isSuperAdminUser) {
+      this.assignmentsStatus = 'loaded';
+      return;
+    }
 
     try {
-      const snap = await getDocs(collection(db, 'counsellorAssignments'));
+      const snap = await withFirestoreRetry(
+        'assignmentsSync',
+        () => getDocs(collection(db!, 'counsellorAssignments')),
+        { path: 'counsellorAssignments', operationType: OperationType.LIST }
+      );
       const firestoreAssignments: CounsellorAssignmentHistory[] = [];
       snap.forEach((docSnap) => {
         const data = docSnap.data() as CounsellorAssignmentHistory;
@@ -1054,107 +1841,85 @@ class DataService {
           });
         }
       });
-      if (firestoreAssignments.length > 0) {
-        const asgnMap = new Map<string, CounsellorAssignmentHistory>();
-        for (const a of this.counsellorAssignments) {
-          asgnMap.set(a.id, a);
-        }
-        for (const fa of firestoreAssignments) {
-          asgnMap.set(fa.id, fa);
-        }
-        this.counsellorAssignments = Array.from(asgnMap.values()).sort(
-          (a, b) => new Date(b.changedAt).getTime() - new Date(a.changedAt).getTime()
-        );
-        this.saveToStorage();
-        this.notify();
+      const asgnMap = new Map<string, CounsellorAssignmentHistory>();
+      for (const fa of firestoreAssignments) {
+        asgnMap.set(fa.id, fa);
       }
+      this.counsellorAssignments = Array.from(asgnMap.values()).sort(
+        (a, b) => new Date(b.changedAt).getTime() - new Date(a.changedAt).getTime()
+      );
+      this.assignmentsStatus = 'loaded';
+      this.notify();
     } catch (err: any) {
+      this.assignmentsStatus = 'error';
+      this.assignmentsError = err?.message || 'Unable to load assignments.';
       console.warn('[DataService] Firestore assignments sync notice:', err?.message || err);
+      this.notify();
     }
   }
 
   /**
-   * Authoritative synchronization of forms and workflows from Cloud Firestore
+   * Authoritative synchronization of forms and workflows from Cloud Firestore.
+   * Uses single onSnapshot listeners without redundant initial getDocs reads.
    */
   public async syncFormsAndWorkflowsFromFirestore(): Promise<void> {
     if (!db || !isFirebaseConfigured) return;
     try {
-      // 1. Sync Forms
-      const formsSnap = await getDocs(collection(db, 'forms'));
-      if (!formsSnap.empty) {
-        const firestoreForms: FormDefinition[] = [];
-        formsSnap.forEach((docSnap) => {
-          const data = docSnap.data() as FormDefinition;
-          if (data && data.name) {
-            firestoreForms.push({ ...data, id: data.id || docSnap.id });
+      if (!this.firestoreFormsUnsubscribe) {
+        this.firestoreFormsUnsubscribe = onSnapshot(
+          collection(db, 'forms'),
+          (snapshot) => {
+            if (snapshot.empty) {
+              // Only Super Admin is permitted to seed forms by firestore.rules
+              if (authService.isSuperAdmin()) {
+                for (const f of INITIAL_FORMS) {
+                  setDoc(doc(db!, 'forms', f.id), cleanForFirestore(f), { merge: true }).catch(() => {});
+                }
+              }
+              return;
+            }
+            const realtimeForms: FormDefinition[] = [];
+            snapshot.forEach((docSnap) => {
+              const data = docSnap.data() as FormDefinition;
+              if (data && data.name) {
+                realtimeForms.push({ ...data, id: data.id || docSnap.id });
+              }
+            });
+            if (realtimeForms.length > 0) {
+              this.forms = realtimeForms.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+              this.saveToStorage([STORAGE_KEYS.FORMS]);
+              this.notify();
+            }
+          },
+          (err) => {
+            console.warn('[DataService] Firestore forms listener notice:', err?.message || err);
           }
-        });
-        if (firestoreForms.length > 0) {
-          this.forms = firestoreForms.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-        }
-      } else {
-        // Seed standard GamblePause forms into Firestore so Firestore is single source of truth
-        const seedForms = [...INITIAL_FORMS];
-        for (const f of seedForms) {
-          setDoc(doc(db, 'forms', f.id), cleanForFirestore(f), { merge: true }).catch(() => {});
-        }
+        );
       }
 
-      if (this.firestoreFormsUnsubscribe) {
-        this.firestoreFormsUnsubscribe();
-      }
-      this.firestoreFormsUnsubscribe = onSnapshot(collection(db, 'forms'), (snapshot) => {
-        const realtimeForms: FormDefinition[] = [];
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data() as FormDefinition;
-          if (data && data.name) {
-            realtimeForms.push({ ...data, id: data.id || docSnap.id });
+      if (!this.firestoreWorkflowsUnsubscribe) {
+        this.firestoreWorkflowsUnsubscribe = onSnapshot(
+          collection(db, 'workflows'),
+          (snapshot) => {
+            const realtimeWfs: WorkflowStage[] = [];
+            snapshot.forEach((docSnap) => {
+              const data = docSnap.data() as WorkflowStage;
+              if (data && data.stageName) {
+                realtimeWfs.push({ ...data, id: data.id || docSnap.id });
+              }
+            });
+            if (realtimeWfs.length > 0) {
+              this.workflows = realtimeWfs.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+              this.cleanseWorkflows();
+              this.saveToStorage([STORAGE_KEYS.WORKFLOWS]);
+              this.notify();
+            }
+          },
+          (err) => {
+            console.warn('[DataService] Firestore workflows listener notice:', err?.message || err);
           }
-        });
-        if (realtimeForms.length > 0) {
-          this.forms = realtimeForms.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-          this.saveToStorage();
-          this.notify();
-        }
-      });
-
-      // 2. Sync Workflows
-      const wfSnap = await getDocs(collection(db, 'workflows'));
-      if (!wfSnap.empty) {
-        const firestoreWfs: WorkflowStage[] = [];
-        wfSnap.forEach((docSnap) => {
-          const data = docSnap.data() as WorkflowStage;
-          if (data && data.stageName) {
-            firestoreWfs.push({ ...data, id: data.id || docSnap.id });
-          }
-        });
-        if (firestoreWfs.length > 0) {
-          this.workflows = firestoreWfs.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-        }
+        );
       }
-
-      if (this.firestoreWorkflowsUnsubscribe) {
-        this.firestoreWorkflowsUnsubscribe();
-      }
-      this.firestoreWorkflowsUnsubscribe = onSnapshot(collection(db, 'workflows'), (snapshot) => {
-        const realtimeWfs: WorkflowStage[] = [];
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data() as WorkflowStage;
-          if (data && data.stageName) {
-            realtimeWfs.push({ ...data, id: data.id || docSnap.id });
-          }
-        });
-        if (realtimeWfs.length > 0) {
-          this.workflows = realtimeWfs.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-          this.cleanseWorkflows();
-          this.saveToStorage();
-          this.notify();
-        }
-      });
-
-      this.cleanseWorkflows();
-      this.saveToStorage();
-      this.notify();
     } catch (err: any) {
       console.warn('[DataService] Firestore forms/workflows sync notice:', err?.message || err);
     }
@@ -1169,129 +1934,139 @@ class DataService {
     if (!user) return;
 
     if (user.role === 'Counsellor') {
-      try {
-        const notifsMap = new Map<string, NotificationLog>();
-        const userEmail = (user.email || '').toLowerCase().trim();
-        const staffMember = this.staff.find(
-          (s) => s.authUid === user.id || s.id === user.id || (userEmail && s.email?.toLowerCase() === userEmail)
+      if (this.firestoreNotificationsUnsubscribe) {
+        this.firestoreNotificationsUnsubscribe();
+        this.firestoreNotificationsUnsubscribe = null;
+      }
+
+      const staffMember = this.staff.find(
+        (s) => s.authUid === user.id || s.id === user.id
+      );
+      const staffId = staffMember?.id;
+
+      const byIdMap = new Map<string, NotificationLog>();
+      const byAuthUidMap = new Map<string, NotificationLog>();
+      const byStaffIdMap = new Map<string, NotificationLog>();
+      const unsubs: (() => void)[] = [];
+
+      const publishMerged = () => {
+        const merged = new Map<string, NotificationLog>();
+        byStaffIdMap.forEach((n, id) => merged.set(id, n));
+        byAuthUidMap.forEach((n, id) => merged.set(id, n));
+        byIdMap.forEach((n, id) => merged.set(id, n));
+        this.notifications = Array.from(merged.values()).sort(
+          (a, b) => new Date(b.scheduledFor || b.sentAt || 0).getTime() - new Date(a.scheduledFor || a.sentAt || 0).getTime()
         );
-        const counsellorName = user.name || staffMember?.name;
-        const staffId = staffMember?.id;
+        this.notificationsStatus = 'loaded';
+        this.notify();
+      };
 
-        // Query 1: by counsellorId == user.id
-        try {
-          const qId = query(collection(db, 'notifications'), where('counsellorId', '==', user.id));
-          const snapId = await getDocs(qId);
-          snapId.forEach((docSnap) => {
-            const data = docSnap.data() as NotificationLog;
-            if (data && data.messageBody) notifsMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
-          });
-        } catch (e: any) {
-          console.warn('[DataService] Counsellor notifications by counsellorId notice:', e?.message || e);
-        }
+      try {
+        this.notificationsStatus = 'loading';
+        const qId = query(collection(db, 'notifications'), where('counsellorId', '==', user.id));
+        unsubs.push(
+          onSnapshot(
+            qId,
+            (snap) => {
+              byIdMap.clear();
+              snap.forEach((docSnap) => {
+                const data = docSnap.data() as NotificationLog;
+                if (data && data.messageBody) byIdMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
+              });
+              publishMerged();
+            },
+            (e) => console.warn('[DataService] Counsellor notifications listener notice:', e?.message || e)
+          )
+        );
 
-        // Query 2: by counsellorName == counsellorName
-        if (counsellorName) {
-          try {
-            const qName = query(collection(db, 'notifications'), where('counsellorName', '==', counsellorName));
-            const snapName = await getDocs(qName);
-            snapName.forEach((docSnap) => {
-              const data = docSnap.data() as NotificationLog;
-              if (data && data.messageBody) notifsMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
-            });
-          } catch (e: any) {
-            console.warn('[DataService] Counsellor notifications by counsellorName notice:', e?.message || e);
-          }
-        }
+        const qAuthUid = query(collection(db, 'notifications'), where('counsellorAuthUid', '==', user.id));
+        unsubs.push(
+          onSnapshot(
+            qAuthUid,
+            (snap) => {
+              byAuthUidMap.clear();
+              snap.forEach((docSnap) => {
+                const data = docSnap.data() as NotificationLog;
+                if (data && data.messageBody) byAuthUidMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
+              });
+              publishMerged();
+            },
+            () => {}
+          )
+        );
 
-        // Query 3: by staffId if distinct
         if (staffId && staffId !== user.id) {
-          try {
-            const qStaff = query(collection(db, 'notifications'), where('counsellorId', '==', staffId));
-            const snapStaff = await getDocs(qStaff);
-            snapStaff.forEach((docSnap) => {
-              const data = docSnap.data() as NotificationLog;
-              if (data && data.messageBody) notifsMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
-            });
-          } catch {
-            // Safely ignored
-          }
+          const qStaffId = query(collection(db, 'notifications'), where('counsellorId', '==', staffId));
+          unsubs.push(
+            onSnapshot(
+              qStaffId,
+              (snap) => {
+                byStaffIdMap.clear();
+                snap.forEach((docSnap) => {
+                  const data = docSnap.data() as NotificationLog;
+                  if (data && data.messageBody) byStaffIdMap.set(data.id || docSnap.id, { ...data, id: data.id || docSnap.id });
+                });
+                publishMerged();
+              },
+              () => {}
+            )
+          );
         }
 
-        const firestoreNotifs = Array.from(notifsMap.values());
-        if (firestoreNotifs.length > 0) {
-          const nMap = new Map<string, NotificationLog>();
-          for (const n of this.notifications) nMap.set(n.id, n);
-          for (const fn of firestoreNotifs) {
-            const existing = nMap.get(fn.id);
-            const isRead = Boolean(fn.isRead || existing?.isRead);
-            const readBy = Array.from(new Set([...(fn.readBy || []), ...(existing?.readBy || [])]));
-            nMap.set(fn.id, {
-              ...fn,
-              isRead,
-              readBy,
-              readAt: fn.readAt || existing?.readAt,
-            });
-          }
-          this.notifications = Array.from(nMap.values()).sort(
-            (a, b) => new Date(b.scheduledFor || b.sentAt || 0).getTime() - new Date(a.scheduledFor || a.sentAt || 0).getTime()
-          );
-          this.saveToStorage();
-          this.notify();
-        }
+        this.firestoreNotificationsUnsubscribe = () => {
+          unsubs.forEach((u) => {
+            try { u(); } catch {}
+          });
+        };
       } catch (err: any) {
+        this.notificationsStatus = 'error';
+        this.notificationsError = err?.message || 'Unable to load notifications.';
         console.warn('[DataService] Counsellor notifications sync notice:', err?.message || err);
       }
       return;
     }
 
+    const userEmailLower = (user.email || '').toLowerCase();
     const isSuperAdminUser =
       user.role === 'Super Admin' ||
-      ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org', 'stevobenjo@gmail.com'].includes(
-        user.email?.toLowerCase() || ''
-      );
-    if (!isSuperAdminUser) return;
+      ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org', 'stevobenjo@gmail.com'].includes(userEmailLower);
+    if (!isSuperAdminUser) {
+      this.notificationsStatus = 'loaded';
+      return;
+    }
 
     try {
-      const snap = await getDocs(collection(db, 'notifications'));
-      if (!snap.empty) {
-        const firestoreNotifs: NotificationLog[] = [];
-        snap.forEach((docSnap) => {
-          const data = docSnap.data() as NotificationLog;
-          if (data && data.messageBody) {
-            firestoreNotifs.push({ ...data, id: data.id || docSnap.id });
-          }
-        });
-        if (firestoreNotifs.length > 0) {
-          const nMap = new Map<string, NotificationLog>();
-          for (const n of this.notifications) nMap.set(n.id, n);
-          for (const fn of firestoreNotifs) {
-            const existing = nMap.get(fn.id);
-            const isRead = Boolean(fn.isRead || existing?.isRead);
-            const readBy = Array.from(new Set([...(fn.readBy || []), ...(existing?.readBy || [])]));
-            nMap.set(fn.id, {
-              ...fn,
-              isRead,
-              readBy,
-              readAt: fn.readAt || existing?.readAt,
-            });
-          }
-          this.notifications = Array.from(nMap.values()).sort(
-            (a, b) => new Date(b.scheduledFor || b.sentAt || 0).getTime() - new Date(a.scheduledFor || a.sentAt || 0).getTime()
-          );
-          this.saveToStorage();
-          this.notify();
+      this.notificationsStatus = 'loading';
+      const snap = await withFirestoreRetry(
+        'notificationsSync',
+        () => getDocs(collection(db!, 'notifications')),
+        { path: 'notifications', operationType: OperationType.LIST }
+      );
+      const firestoreNotifs: NotificationLog[] = [];
+      snap.forEach((docSnap) => {
+        const data = docSnap.data() as NotificationLog;
+        if (data && data.messageBody) {
+          firestoreNotifs.push({ ...data, id: data.id || docSnap.id });
         }
-      }
+      });
+      this.notifications = firestoreNotifs.sort(
+        (a, b) => new Date(b.scheduledFor || b.sentAt || 0).getTime() - new Date(a.scheduledFor || a.sentAt || 0).getTime()
+      );
+      this.notificationsStatus = 'loaded';
+      this.notificationsError = null;
+      this.notify();
     } catch (err: any) {
+      this.notificationsStatus = 'error';
+      this.notificationsError = err?.message || 'Unable to load notifications.';
       console.warn('[DataService] Firestore notifications sync notice:', err?.message || err);
+      this.notify();
     }
   }
 
   /**
    * Merges real Firestore clients authoritatively without keeping stale demo records
    */
-  private mergeFirestoreClients(firestoreClients: Client[]): void {
+  private mergeFirestoreClients(firestoreClients: Client[], emitNotify: boolean = true): void {
     if (!Array.isArray(firestoreClients)) return;
 
     this.clients = firestoreClients.sort((a, b) => {
@@ -1299,10 +2074,13 @@ class DataService {
       const timeB = new Date(b.registrationDate).getTime() || 0;
       return timeB - timeA;
     });
+    this.invalidateClientsCache();
 
     this.authoritativeLoaded = true;
-    this.saveToStorage();
-    this.notify();
+    this.clientsLoaded = true;
+    if (emitNotify) {
+      this.notify();
+    }
   }
 
   private cleanseStaleStaff() {
@@ -1314,7 +2092,7 @@ class DataService {
     ]);
 
     this.staff = this.staff.filter((s) => {
-      const cleanName = s.name.trim().toLowerCase();
+      const cleanName = (s.name || '').trim().toLowerCase();
       const cleanEmail = (s.email || '').trim().toLowerCase();
       if (fakeNames.includes(cleanName)) return false;
       if (decommissionedStaffIds.has(s.id)) return false;
@@ -1379,139 +2157,100 @@ class DataService {
   }
 
   public async syncWithBackend(): Promise<void> {
-    // Cloud Firestore is the single authoritative source of truth.
-    // Local server json cache does not overwrite production Firestore data.
+    // Cloud Firestore (with persistentLocalCache) is the single authoritative source of truth.
     return;
-  }
-
-  private initRealtimeEvents() {
-    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
-    try {
-      if (this.eventSource) {
-        this.eventSource.close();
-      }
-      this.eventSource = new EventSource('/api/events');
-      this.eventSource.onmessage = (event) => {
-        try {
-          const payload = JSON.parse(event.data);
-          if (payload.type === 'CLIENT_SAVED' || payload.type === 'CLIENT_UPDATED') {
-            const client: Client = payload.data;
-            const idx = this.clients.findIndex((c) => c.id === client.id);
-            if (idx >= 0) {
-              this.clients[idx] = client;
-            } else {
-              this.clients.unshift(client);
-            }
-            this.saveToStorage();
-            this.notify();
-          } else if (payload.type === 'COUNSELLOR_ASSIGNED') {
-            const { client, assignment, notification } = payload.data;
-            if (client) {
-              const idx = this.clients.findIndex((c) => c.id === client.id);
-              if (idx >= 0) this.clients[idx] = client;
-            }
-            if (assignment) {
-              const existingIdx = this.counsellorAssignments.findIndex((a) => a.id === assignment.id);
-              if (existingIdx === -1) this.counsellorAssignments.unshift(assignment);
-            }
-            if (notification) {
-              const existingN = this.notifications.findIndex((n) => n.id === notification.id);
-              if (existingN === -1) this.notifications.unshift(notification);
-            }
-            this.saveToStorage();
-            this.notify();
-          } else if (payload.type === 'COUNSELLOR_STATUS_CHANGED') {
-            const { counsellorId, status } = payload.data;
-            const counsellor = this.staff.find((s) => s.id === counsellorId);
-            if (counsellor) {
-              counsellor.active = status === 'Active';
-              this.saveToStorage();
-              this.notify();
-            }
-          } else if (payload.type === 'SUBMISSION_CREATED') {
-            const submission = payload.data;
-            const idx = this.submissions.findIndex((s) => s.id === submission.id);
-            if (idx === -1) {
-              this.submissions.unshift(submission);
-              this.saveToStorage();
-              this.notify();
-            }
-          } else if (payload.type === 'NOTIFICATION_CREATED') {
-            const notif = payload.data;
-            const idx = this.notifications.findIndex((n) => n.id === notif.id);
-            if (idx === -1) {
-              this.notifications.unshift(notif);
-              this.saveToStorage();
-              this.notify();
-            }
-          }
-        } catch (e) {
-          console.warn('[DataService] Error parsing realtime event:', e);
-        }
-      };
-      this.eventSource.onerror = () => {
-        // If SSE endpoint is unreachable (e.g. serverless Vercel deployment), cleanly close immediately
-        if (this.eventSource) {
-          this.eventSource.close();
-          this.eventSource = null;
-        }
-      };
-    } catch (e) {
-      console.warn('[DataService] SSE init exception:', e);
-    }
   }
 
   private loadFromStorage() {
     if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
+      this.forms = [...INITIAL_FORMS];
+      this.workflows = [...INITIAL_WORKFLOW_STAGES];
       this.cleanseWorkflows();
       return;
     }
     try {
-      const storedClients = localStorage.getItem(STORAGE_KEYS.CLIENTS);
+      // Purge any legacy clinical PHI payloads from localStorage; IndexedDB persistentLocalCache is used instead
+      localStorage.removeItem(STORAGE_KEYS.CLIENTS);
+      localStorage.removeItem(STORAGE_KEYS.SUBMISSIONS);
+      localStorage.removeItem(STORAGE_KEYS.CASE_NOTES);
+      localStorage.removeItem(STORAGE_KEYS.STAFF);
+      localStorage.removeItem(STORAGE_KEYS.NOTIFICATIONS);
+      localStorage.removeItem(STORAGE_KEYS.AUDIT_LOGS);
+      localStorage.removeItem(STORAGE_KEYS.COUNSELLOR_ASSIGNMENTS);
+
       const storedForms = localStorage.getItem(STORAGE_KEYS.FORMS);
       const storedWorkflows = localStorage.getItem(STORAGE_KEYS.WORKFLOWS);
-      const storedSubmissions = localStorage.getItem(STORAGE_KEYS.SUBMISSIONS);
-      const storedNotes = localStorage.getItem(STORAGE_KEYS.CASE_NOTES);
-      const storedStaff = localStorage.getItem(STORAGE_KEYS.STAFF);
-      const storedNotifs = localStorage.getItem(STORAGE_KEYS.NOTIFICATIONS);
-      const storedAudit = localStorage.getItem(STORAGE_KEYS.AUDIT_LOGS);
-      const storedAssignments = localStorage.getItem(STORAGE_KEYS.COUNSELLOR_ASSIGNMENTS);
-
-      this.clients = storedClients ? JSON.parse(storedClients) : [...INITIAL_CLIENTS];
+      const storedSettings = localStorage.getItem(STORAGE_KEYS.SETTINGS);
       this.forms = storedForms ? JSON.parse(storedForms) : [...INITIAL_FORMS];
       this.workflows = storedWorkflows ? JSON.parse(storedWorkflows) : [...INITIAL_WORKFLOW_STAGES];
-      this.submissions = storedSubmissions ? JSON.parse(storedSubmissions) : [...INITIAL_SUBMISSIONS];
-      this.caseNotes = storedNotes ? JSON.parse(storedNotes) : [...INITIAL_CASE_NOTES];
-      this.staff = storedStaff ? JSON.parse(storedStaff) : [...INITIAL_STAFF];
-      this.notifications = storedNotifs ? JSON.parse(storedNotifs) : [...INITIAL_NOTIFICATIONS];
-      this.auditLogs = storedAudit ? JSON.parse(storedAudit) : [...INITIAL_AUDIT_LOGS];
-      this.counsellorAssignments = storedAssignments ? JSON.parse(storedAssignments) : [...INITIAL_ASSIGNMENTS];
+      if (storedSettings) {
+        const parsedSettings = JSON.parse(storedSettings);
+        if (parsedSettings?.assessmentAccessMode === 'scheduled' || parsedSettings?.assessmentAccessMode === 'testing') {
+          this.assessmentAccessMode = parsedSettings.assessmentAccessMode;
+        }
+      }
+
+      this.clients = [];
+      this.invalidateClientsCache();
+      this.submissions = [];
+      this.caseNotes = [];
+      this.staff = [];
+      this.notifications = [];
+      this.auditLogs = [];
+      this.counsellorAssignments = [];
       this.cleanseWorkflows();
     } catch (e) {
-      console.error('Error loading data from localStorage, resetting to defaults', e);
-      this.resetToDefaults();
+      console.error('Error loading schema defaults from localStorage, resetting schema defaults', e);
+      this.forms = [...INITIAL_FORMS];
+      this.workflows = [...INITIAL_WORKFLOW_STAGES];
+      this.clients = [];
+      this.invalidateClientsCache();
+      this.submissions = [];
+      this.caseNotes = [];
+      this.staff = [];
+      this.notifications = [];
+      this.auditLogs = [];
+      this.counsellorAssignments = [];
+      this.cleanseWorkflows();
     }
   }
 
-  private saveToStorage() {
+  private flushDirtyStorageKeys() {
+    if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+    const keys = Array.from(this.dirtyStorageKeys);
+    this.dirtyStorageKeys.clear();
+    for (const key of keys) {
+      try {
+        if (key === STORAGE_KEYS.FORMS) localStorage.setItem(key, JSON.stringify(this.forms));
+        else if (key === STORAGE_KEYS.WORKFLOWS) localStorage.setItem(key, JSON.stringify(this.workflows));
+        else if (key === STORAGE_KEYS.SETTINGS)
+          localStorage.setItem(key, JSON.stringify({ assessmentAccessMode: this.assessmentAccessMode }));
+      } catch (e) {
+        console.warn('Error saving key to localStorage:', key, e);
+      }
+    }
+  }
+
+  private saveToStorage(keys?: string[]) {
     if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
-      this.notify();
       return;
     }
-    try {
-      localStorage.setItem(STORAGE_KEYS.CLIENTS, JSON.stringify(this.clients));
-      localStorage.setItem(STORAGE_KEYS.FORMS, JSON.stringify(this.forms));
-      localStorage.setItem(STORAGE_KEYS.WORKFLOWS, JSON.stringify(this.workflows));
-      localStorage.setItem(STORAGE_KEYS.SUBMISSIONS, JSON.stringify(this.submissions));
-      localStorage.setItem(STORAGE_KEYS.CASE_NOTES, JSON.stringify(this.caseNotes));
-      localStorage.setItem(STORAGE_KEYS.STAFF, JSON.stringify(this.staff));
-      localStorage.setItem(STORAGE_KEYS.NOTIFICATIONS, JSON.stringify(this.notifications));
-      localStorage.setItem(STORAGE_KEYS.AUDIT_LOGS, JSON.stringify(this.auditLogs));
-      localStorage.setItem(STORAGE_KEYS.COUNSELLOR_ASSIGNMENTS, JSON.stringify(this.counsellorAssignments));
-    } catch (e) {
-      console.error('Error saving to storage', e);
+    const allowedNonPhiKeys = new Set([STORAGE_KEYS.FORMS, STORAGE_KEYS.WORKFLOWS, STORAGE_KEYS.SETTINGS]);
+    const targetKeys =
+      keys && keys.length > 0
+        ? keys.filter((k) => allowedNonPhiKeys.has(k))
+        : [STORAGE_KEYS.FORMS, STORAGE_KEYS.WORKFLOWS, STORAGE_KEYS.SETTINGS];
+
+    if (targetKeys.length === 0) return;
+    targetKeys.forEach((k) => this.dirtyStorageKeys.add(k));
+
+    if (this.storageFlushTimer) {
+      clearTimeout(this.storageFlushTimer);
     }
-    this.notify();
+    this.storageFlushTimer = setTimeout(() => {
+      this.storageFlushTimer = null;
+      this.flushDirtyStorageKeys();
+    }, 100);
   }
 
   public subscribe(listener: () => void) {
@@ -1531,6 +2270,7 @@ class DataService {
   }
 
   private notify() {
+    this.invalidateReadCaches();
     this.listeners.forEach((listener) => listener());
   }
 
@@ -1598,7 +2338,7 @@ class DataService {
     this.saveToStorage();
   }
 
-  // --- Clients with STRICT ROLE-BASED ACCESS CONTROL ---
+  // --- Clients with STRICT ROLE-BASED ACCESS CONTROL (stable cached reference per version/user) ---
   public getClients(includeNonGenuine: boolean = false): Client[] {
     const user = authService.getCurrentUser();
     if (!user) {
@@ -1606,34 +2346,49 @@ class DataService {
       return [];
     }
 
+    const cacheKey = `${this.readCacheVersion}:${user.id}:${user.role}:${user.clientId || ''}:${includeNonGenuine ? '1' : '0'}`;
+    const cached = this.clientsViewCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    if (
+      !includeNonGenuine &&
+      (user.role === 'Super Admin' ||
+        user.role === 'Staff' ||
+        user.role === 'Analyst / Viewer' ||
+        user.role === 'Analyst')
+    ) {
+      if (!this.genuineClientsCache) {
+        this.genuineClientsCache = this.clients.filter(isGenuineClient);
+      }
+      this.clientsViewCache.set(cacheKey, this.genuineClientsCache);
+      return this.genuineClientsCache;
+    }
+
     let result: Client[] = [];
     if (user.role === 'Super Admin') {
       result = [...this.clients];
     } else if (user.role === 'Counsellor') {
-      // Counsellor sees ONLY clients assigned to them
-      const userEmail = (user.email || '').toLowerCase().trim();
+      // Counsellor sees ONLY clients assigned via Firebase Auth UID or verified immutable /staff/{id}
       const staffMember = this.staff.find(
-        (s) => s.authUid === user.id || s.id === user.id || (userEmail && s.email?.toLowerCase() === userEmail)
+        (s) => s.authUid === user.id || s.id === user.id
       );
       const staffId = staffMember?.id;
-      const staffName = staffMember?.name || user.name;
-      const cleanName = (staffName || user.name || '').trim().toLowerCase();
 
       result = this.clients.filter((c) => {
-        if (c.assignedCounsellorId && (c.assignedCounsellorId === user.id || (staffId && c.assignedCounsellorId === staffId))) {
-          return true;
+        const assignedUid = (c.assignedCounsellorAuthUid || '').trim();
+        if (assignedUid) {
+          return assignedUid === user.id;
         }
-        if (c.assignedCounsellorName && cleanName) {
-          const cName = c.assignedCounsellorName.trim().toLowerCase();
-          if (cName === cleanName) return true;
-          const firstPart = cleanName.split(' ')[0];
-          if (firstPart.length > 2 && cName.includes(firstPart)) return true;
-        }
-        return false;
+        const assignedId = (c.assignedCounsellorId || '').trim();
+        return assignedId === user.id || Boolean(staffId && assignedId === staffId);
       });
     } else if (user.role === 'Client') {
       // Client sees ONLY their own client record (by clientId or matching authUid)
-      return this.clients.filter((c) => c.id === user.clientId || c.authUid === user.id);
+      result = this.clients.filter((c) => c.id === user.clientId || c.authUid === user.id);
+      this.clientsViewCache.set(cacheKey, result);
+      return result;
     } else if (user.role === 'Staff' || user.role === 'Analyst / Viewer' || user.role === 'Analyst') {
       result = [...this.clients];
     }
@@ -1642,6 +2397,7 @@ class DataService {
       result = result.filter(isGenuineClient);
     }
 
+    this.clientsViewCache.set(cacheKey, result);
     return result;
   }
 
@@ -1660,8 +2416,11 @@ class DataService {
 
     if (db && isFirebaseConfigured) {
       try {
-        const q = query(collection(db, 'clients'), where('authUid', '==', authUid));
-        const snap = await getDocs(q);
+        const snap = await withFirestoreRetry(
+          'getClientByAuthUid',
+          () => getDocs(query(collection(db!, 'clients'), where('authUid', '==', authUid), limit(1))),
+          { path: 'clients', operationType: OperationType.LIST }
+        );
         if (!snap.empty) {
           const docSnap = snap.docs[0];
           const data = docSnap.data() as Client;
@@ -1678,11 +2437,12 @@ class DataService {
               } else {
                 this.clients.unshift(clientRecord);
               }
-              this.saveToStorage();
+              this.invalidateClientsCache();
             } else {
               const existingIndex = this.clients.findIndex((c) => c.id === clientRecord.id);
               if (existingIndex >= 0) {
                 this.clients[existingIndex] = clientRecord;
+                this.invalidateClientsCache();
               }
             }
             return clientRecord;
@@ -1709,28 +2469,22 @@ class DataService {
     }
 
     if (user.role === 'Client') {
-      // Client can view their own client ID or record matching their auth UID
       if (user.clientId === client.id || client.authUid === user.id) return client;
-      // Access denied when querying another client ID
       return undefined;
     }
 
     if (user.role === 'Counsellor') {
-      const userEmail = (user.email || '').toLowerCase().trim();
       const staffMember = this.staff.find(
-        (s) => s.authUid === user.id || s.id === user.id || (userEmail && s.email?.toLowerCase() === userEmail)
+        (s) => s.authUid === user.id || s.id === user.id
       );
       const staffId = staffMember?.id;
-      const staffName = staffMember?.name || user.name;
-      const cleanName = (staffName || user.name || '').trim().toLowerCase();
 
-      const isAssigned =
-        client.assignedCounsellorId === user.id ||
-        (staffId && client.assignedCounsellorId === staffId) ||
-        (client.assignedCounsellorName && cleanName && client.assignedCounsellorName.toLowerCase() === cleanName) ||
-        (client.assignedCounsellorName && cleanName && client.assignedCounsellorName.toLowerCase().includes(cleanName.split(' ')[0]));
+      const assignedUid = (client.assignedCounsellorAuthUid || '').trim();
+      const isAssigned = assignedUid
+        ? assignedUid === user.id
+        : (client.assignedCounsellorId || '').trim() === user.id ||
+          Boolean(staffId && (client.assignedCounsellorId || '').trim() === staffId);
       if (isAssigned) return client;
-      // Counsellor cannot access unassigned client
       return undefined;
     }
 
@@ -1768,7 +2522,6 @@ class DataService {
     const targetFormId = client.nextAssessmentId || client.currentStageId || 'form-recovery-1';
     const form = this.forms.find((f) => f.id === targetFormId) || this.forms[0];
 
-    // Check if the assessment was already completed
     const existingSubmissions = this.submissions.filter((s) => s.clientId === client.id);
     const prior = existingSubmissions.find((s) => s.formId === form?.id || s.formName === form?.name);
 
@@ -1789,34 +2542,81 @@ class DataService {
     };
   }
 
+  /**
+   * Asynchronous token resolution that also hydrates the client & their prior assessment
+   * responses from Cloud Firestore when an authenticated session hasn't loaded them yet.
+   */
+  public async resolveSecureTokenAsync(token: string): Promise<{
+    valid: boolean;
+    client?: Client;
+    form?: FormDefinition;
+    isCompleted?: boolean;
+    isExpired?: boolean;
+    error?: string;
+  }> {
+    if (!token || token.length < 8) {
+      return { valid: false, error: 'Invalid or unrecognized assessment link.' };
+    }
+
+    let client = this.getClientByAccessKey(token);
+    if (!client && db && isFirebaseConfigured && auth.currentUser) {
+      try {
+        const snap = await getDocs(query(collection(db, 'clients'), where('secureAccessKey', '==', token), limit(1)));
+        if (!snap.empty) {
+          const data = snap.docs[0].data() as Client;
+          if (data && data.id) {
+            client = { ...data, isDemo: Boolean(data.isDemo) };
+            const idx = this.clients.findIndex((c) => c.id === client!.id);
+            if (idx >= 0) this.clients[idx] = client;
+            else this.clients.unshift(client);
+            this.invalidateClientsCache();
+          }
+        }
+      } catch (err: any) {
+        console.warn('[DataService] Async token lookup notice:', err?.message || err);
+      }
+    }
+
+    if (client && auth.currentUser) {
+      await this.fetchClientDetailBundle(client.id).catch(() => {});
+    }
+
+    return this.resolveSecureToken(token);
+  }
+
   public async generateNextClientId(): Promise<string> {
-    // Baseline floor starts after historical records (GP-0001 through GP-0376) and prior test allocations
     const BASELINE_FLOOR = 3000;
 
-    // 1. Query server endpoint for synchronized sequence counter with strict timeout to prevent UI freezes
+    // 1. Query authenticated server atomic counter endpoint when user session & Admin SDK are available
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 2000);
-      const res = await fetch('/api/clients/next-id', {
-        method: 'POST',
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-      if (res.ok) {
-        const data = await res.json();
-        if (data && data.nextId) {
-          const match = data.nextId.match(/^GP-(\d+)$/i);
-          if (match) {
-            const num = parseInt(match[1], 10);
-            if (!isNaN(num) && num > BASELINE_FLOOR) {
-              localStorage.setItem('gp_last_client_seq', String(num));
-              return data.nextId;
+      const idToken = auth?.currentUser ? await auth.currentUser.getIdToken() : '';
+      if (idToken) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 2500);
+        const res = await fetch(resolveApiUrl('/api/clients/next-id'), {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+          },
+          signal: controller.signal,
+        });
+        clearTimeout(timeoutId);
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.allocated === true && data.nextId) {
+            const match = String(data.nextId).match(/^GP-(\d+)$/i);
+            if (match) {
+              const num = parseInt(match[1], 10);
+              if (!isNaN(num) && num > BASELINE_FLOOR) {
+                localStorage.setItem('gp_last_client_seq', String(num));
+                return data.nextId;
+              }
             }
           }
         }
       }
     } catch {
-      // Backend not reachable or timed out, fall back immediately to robust local calculation
+      // Backend not reachable or Admin SDK not configured; use client-side derivation + collision probe
     }
 
     // 2. Scan in-memory clients
@@ -1840,6 +2640,36 @@ class DataService {
     return `GP-${String(nextNum).padStart(4, '0')}`;
   }
 
+  private enqueueWelcomeCommunicationsForClient(client: Client, timestampIso: string) {
+    const alreadyHasWelcome = this.notifications.some(
+      (n) => n.clientId === client.id && n.triggerType === 'Welcome'
+    );
+    if (alreadyHasWelcome) return;
+
+    this.queueNotification({
+      clientId: client.id,
+      clientName: `${client.firstName} ${client.lastName}`,
+      channel: 'Email',
+      recipient: client.email,
+      subject: 'Welcome to GamblePause Initiative Africa',
+      messageBody: `Hello ${client.firstName},\n\nThank you for taking the courageous first step with GamblePause. Your registration has been received and your unique client record is created.\n\nYour Initial Assessment is ready now. Please complete it here: https://gamblepause.org/assess/${client.secureAccessKey}\n\nWe are walking this journey with you.\n\nWarmly,\nGamblePause Initiative Africa`,
+      triggerType: 'Welcome',
+      status: 'Queued',
+      scheduledFor: timestampIso,
+    });
+
+    this.queueNotification({
+      clientId: client.id,
+      clientName: `${client.firstName} ${client.lastName}`,
+      channel: 'SMS',
+      recipient: client.phone,
+      messageBody: `GamblePause Africa: Welcome ${client.firstName}. Your assessment link is ready: https://gamblepause.org/a/${client.secureAccessKey}. We are here to support you.`,
+      triggerType: 'Welcome',
+      status: 'Queued',
+      scheduledFor: timestampIso,
+    });
+  }
+
   public async registerClient(biodata: {
     firstName: string;
     lastName: string;
@@ -1850,254 +2680,609 @@ class DataService {
     email: string;
     state: string;
     location: string;
+    country?: string;
     occupation: string;
     maritalStatus: 'Single' | 'Married' | 'Divorced' | 'Widowed' | 'Separated';
     howHeard: string;
     emergencyContact?: { name: string; relationship: string; phone: string };
     consentGiven: boolean;
     authUid?: string;
+    registrationRequestId?: string;
   }): Promise<Client> {
-    // If Super Admin is active, fetch current clients to guarantee correct non-colliding client ID
-    if (db && isFirebaseConfigured && authService.isSuperAdmin()) {
-      try {
-        const snap = await getDocs(collection(db, 'clients'));
-        const remoteClients: Client[] = [];
-        snap.forEach((docSnap) => {
-          const d = docSnap.data() as Client;
-          if (d && d.id) {
-            remoteClients.push({
-              ...d,
-              isDemo: false,
-            });
-          }
-        });
-        if (remoteClients.length > 0) {
-          this.mergeFirestoreClients(remoteClients);
-        }
-      } catch (e) {
-        console.warn('[Firestore] Pre-registration client query notice:', e);
-      }
+    const cleanCountry = String(biodata.country || '').replace(/\s+/g, ' ').trim();
+    if (cleanCountry.toLowerCase() === 'other') {
+      throw new Error('Please enter your actual country name instead of "Other".');
     }
-
-    // Check if client record already exists for this authenticated UID
-    let existingClient: Client | undefined;
-    if (biodata.authUid) {
-      existingClient = await this.getClientByAuthUid(biodata.authUid);
-    }
-
-    const clientId = existingClient?.id || (await this.generateNextClientId());
-    const secureKey = existingClient?.secureAccessKey || `sec_${clientId.toLowerCase().replace('-', '')}_${Math.random().toString(36).substring(2, 10)}`;
-    const now = new Date().toISOString();
-
-    // Assign a counsellor evenly among active Counsellors ONLY (Super Admin, Staff, Analyst, Viewer, and inactive users are strictly excluded)
-    const activeCounsellors = this.staff.filter(
-      (s) => s.role === 'Counsellor' && s.active !== false && s.status !== 'Deactivated' && s.status !== 'Archived'
-    );
-    const assignedCounsellor = existingClient?.assignedCounsellorId
-      ? this.staff.find((s) => s.id === existingClient?.assignedCounsellorId)
-      : (activeCounsellors.length > 0 ? activeCounsellors[this.clients.length % activeCounsellors.length] : undefined);
-
-    // Determine initial assessment for the canonical 6-stage clinical pathway
-    const activeStages = this.getWorkflows(false);
-    const initialStage = activeStages.find((w) => w.order === 1) || activeStages[0] || this.workflows.find((w) => w.id === 'stage-assessment-1' || w.formId === 'form-recovery-1');
-    const initialForm = this.forms.find((f) => f.id === initialStage?.formId || f.id === 'form-recovery-1') || this.forms[0];
-
-    let newClient: Client = {
-      ...(existingClient || {}),
-      id: clientId,
+    const normalizedBiodata = {
       ...biodata,
-      registrationDate: existingClient?.registrationDate || now,
-      createdAt: existingClient?.createdAt || now,
-      registeredAt: existingClient?.registeredAt || now,
-      status: 'Active',
-      currentStageId: existingClient?.currentStageId || initialStage?.id || 'stage-assessment-1',
-      currentStageName: existingClient?.currentStageName || initialStage?.stageName || 'Assessment 1.0',
-      nextAssessmentId: existingClient?.nextAssessmentId || initialForm?.id || 'form-recovery-1',
-      nextAssessmentName: existingClient?.nextAssessmentName || initialForm?.name || 'Assessment 1.0',
-      nextAssessmentDueDate: existingClient?.nextAssessmentDueDate || now, // ready immediately upon registration
-      assignedCounsellorId: existingClient?.assignedCounsellorId || assignedCounsellor?.id,
-      assignedCounsellorName: existingClient?.assignedCounsellorName || assignedCounsellor?.name,
-      assignedCounsellorPhone: existingClient?.assignedCounsellorPhone || assignedCounsellor?.phone,
-      assignedCounsellorWhatsApp: existingClient?.assignedCounsellorWhatsApp || assignedCounsellor?.whatsappNumber || assignedCounsellor?.phone,
-      lastActivityDate: now,
-      totalAssessmentsCompleted: existingClient?.totalAssessmentsCompleted || 0,
-      totalAssessmentsOverdue: existingClient?.totalAssessmentsOverdue || 0,
-      riskLevel: existingClient?.riskLevel || 'Medium',
-      secureAccessKey: secureKey,
-      isDemo: false,
+      country: cleanCountry || 'Nigeria',
     };
+    const lockKey = (normalizedBiodata.authUid || normalizedBiodata.registrationRequestId || normalizedBiodata.email || 'anonymous')
+      .toLowerCase()
+      .trim();
+    if (this.inFlightRegistrations.has(lockKey)) {
+      throw new Error('Registration is already being submitted. Please wait a moment.');
+    }
 
-    // Authoritative Cloud Firestore write with collision protection: Await and verify BEFORE local storage persistence
-    if (db && isFirebaseConfigured) {
-      const BASELINE_FLOOR = 3000;
-      let candidateClient = { ...newClient };
-      let writeSuccess = false;
-      let attempts = 0;
+    const requestId =
+      biodata.registrationRequestId ||
+      `reg-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
 
-      while (!writeSuccess && attempts < 50) {
+    this.inFlightRegistrations.add(lockKey);
+    perfMonitor.start('registerClient');
+
+    try {
+      // Check if client record already exists for this authenticated UID (strict idempotency guard)
+      if (biodata.authUid) {
+        const existingClient = await this.getClientByAuthUid(biodata.authUid);
+        if (existingClient) {
+          return existingClient;
+        }
+      }
+
+      const activeStages = this.getWorkflows(false);
+      const initialStage =
+        activeStages.find((w) => w.order === 1) ||
+        activeStages[0] ||
+        this.workflows.find((w) => w.id === 'stage-assessment-1' || w.formId === 'form-recovery-1');
+      const initialForm =
+        this.forms.find((f) => f.id === initialStage?.formId || f.id === 'form-recovery-1') || this.forms[0];
+
+      const stageId = initialStage?.id || 'stage-assessment-1';
+      const stageName = initialStage?.stageName || 'Assessment 1.0';
+      const nextAssessmentId = initialForm?.id || 'form-recovery-1';
+      const nextAssessmentName = initialForm?.name || 'Assessment 1.0';
+
+      // =========================================================================
+      // 1. PRIMARY AUTHORITATIVE SERVER-SIDE TRANSACTION (/api/clients/register)
+      //    Verifies Firebase Auth user status, /staff & /users eligibility, and
+      //    executes atomic round-robin rotation + idempotency lock inside Firestore.
+      // =========================================================================
+      if (isFirebaseConfigured && auth.currentUser) {
+        let serverFallbackRequired = false;
         try {
-          const cleanPayload = cleanForFirestore(candidateClient);
-          await setDoc(doc(db, 'clients', cleanPayload.id), cleanPayload, { merge: true });
-          console.log(`[Firestore] Client ${cleanPayload.id} successfully written and verified in Firestore.`);
-          writeSuccess = true;
-          newClient = candidateClient;
-          const match = candidateClient.id.match(/^GP-(\d+)$/i);
-          if (match) {
-            const usedNum = parseInt(match[1], 10);
-            if (!isNaN(usedNum)) {
-              localStorage.setItem('gp_last_client_seq', String(usedNum));
+          const idToken = await auth.currentUser.getIdToken();
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 12000);
+          const resp = await fetch(resolveApiUrl('/api/clients/register'), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({
+              biodata: {
+                ...normalizedBiodata,
+                currentStageId: stageId,
+                currentStageName: stageName,
+                nextAssessmentId,
+                nextAssessmentName,
+                registrationRequestId: requestId,
+              },
+            }),
+            signal: controller.signal,
+          });
+          clearTimeout(timeoutId);
+
+          const payload = await resp.json().catch(() => null);
+          if (resp.ok && payload && payload.allocated === true && payload.client) {
+            const registeredClient = normalizeClientRecord(payload.client);
+            const idx = this.clients.findIndex((c) => c.id === registeredClient.id);
+            if (idx >= 0) this.clients[idx] = registeredClient;
+            else this.clients.unshift(registeredClient);
+            this.invalidateClientsCache();
+
+            if (payload.assignment && !this.counsellorAssignments.some((a) => a.id === payload.assignment.id)) {
+              this.counsellorAssignments.unshift(payload.assignment);
+            }
+            if (payload.notification && !this.notifications.some((n) => n.id === payload.notification.id)) {
+              this.notifications.unshift(payload.notification);
+            }
+
+            if (!payload.deduplicated) {
+              const ts = registeredClient.registrationDate || new Date().toISOString();
+              this.enqueueWelcomeCommunicationsForClient(registeredClient, ts);
+
+              if (registeredClient.assignedCounsellorId && payload.notification?.id) {
+                this.dispatchCounsellorAssignmentEmail({
+                  notificationId: payload.notification.id,
+                  clientId: registeredClient.id,
+                  counsellorId: registeredClient.assignedCounsellorId,
+                }).catch((e) => console.warn('[Email Dispatch] Registration email trigger notice:', e));
+              }
+
+              this.logAudit(
+                'REGISTER_CLIENT',
+                'Client',
+                registeredClient.id,
+                registeredClient.assignedCounsellorId
+                  ? `Client ${registeredClient.firstName} ${registeredClient.lastName} registered and automatically assigned to ${registeredClient.assignedCounsellorName || registeredClient.assignedCounsellorId} via round-robin.`
+                  : `Client ${registeredClient.firstName} ${registeredClient.lastName} registered as unassigned (no active counsellor available).`
+              );
+            }
+
+            await authService.registerClientCredentials(
+              registeredClient.id,
+              registeredClient.email,
+              registeredClient.firstName,
+              registeredClient.lastName
+            );
+
+            this.notify();
+            return registeredClient;
+          }
+
+          if (payload && payload.fallbackRequired) {
+            serverFallbackRequired = true;
+          } else if (!resp.ok) {
+            throw new Error(payload?.error || `Server registration failed (${resp.status}).`);
+          } else {
+            serverFallbackRequired = true;
+          }
+        } catch (apiErr: any) {
+          if (apiErr?.name === 'AbortError' || apiErr?.message?.includes('Failed to fetch')) {
+            serverFallbackRequired = true;
+          } else if (!serverFallbackRequired) {
+            throw apiErr;
+          }
+        }
+
+        // =========================================================================
+        // 2. FALLBACK WHEN SERVER ADMIN CREDENTIALS ARE NOT CONFIGURED
+        // =========================================================================
+        if (serverFallbackRequired && db) {
+          const currentUser = authService.getCurrentUser();
+          const isAuthorizedAdminCaller = Boolean(
+            currentUser &&
+              (currentUser.role === 'Super Admin' ||
+                currentUser.role === 'Staff' ||
+                authService.isSuperAdmin())
+          );
+
+          if (isAuthorizedAdminCaller) {
+            // 2a. Super Admin / Staff fallback: fresh server read of /staff & /users + atomic Firestore runTransaction
+            const [staffSnap, usersSnap] = await Promise.all([
+              getDocsFromServer(query(collection(db, 'staff'), where('role', '==', 'Counsellor'))),
+              getDocsFromServer(collection(db, 'users')),
+            ]);
+
+            const staffRefIds: string[] = [];
+            staffSnap.forEach((d) => staffRefIds.push(d.id));
+            const userRefIds = new Set<string>();
+            usersSnap.forEach((d) => userRefIds.add(d.id));
+
+            // Seed scannedMax if settings/counters missing
+            const counterRef = doc(db, 'settings', 'counters');
+            const counterPreSnap = await getDoc(counterRef);
+            const BASELINE_FLOOR = 3000;
+            let scannedMax = BASELINE_FLOOR;
+            if (!counterPreSnap.exists() || typeof counterPreSnap.data()?.clientSeq !== 'number') {
+              const existingClientsSnap = await getDocs(collection(db, 'clients'));
+              existingClientsSnap.forEach((docSnap) => {
+                const idStr = String(docSnap.data()?.id || docSnap.id || '');
+                const m = idStr.match(/^GP-(\d+)$/i);
+                if (m) {
+                  const num = parseInt(m[1], 10);
+                  if (!isNaN(num) && num > scannedMax) scannedMax = num;
+                }
+              });
+            }
+
+            const sanitizedLockId = (biodata.authUid ? `uid_${biodata.authUid}` : `req_${requestId}`)
+              .replace(/[^a-zA-Z0-9_-]/g, '_')
+              .slice(0, 120);
+            const lockRef = doc(db, 'registrationLocks', sanitizedLockId);
+
+            const txResult = await runTransaction(db, async (tx) => {
+              // Phase 1: Document reads inside transaction
+              const [lockSnap, counterSnap] = await Promise.all([
+                tx.get(lockRef),
+                tx.get(counterRef),
+              ]);
+
+              if (lockSnap.exists()) {
+                const lockedClientId = String(lockSnap.data()?.clientId || '');
+                if (lockedClientId) {
+                  const existingSnap = await tx.get(doc(db, 'clients', lockedClientId));
+                  if (existingSnap.exists()) {
+                    return {
+                      deduplicated: true,
+                      client: normalizeClientRecord(existingSnap.data()),
+                      assignment: null as CounsellorAssignmentHistory | null,
+                      notification: null as NotificationLog | null,
+                    };
+                  }
+                }
+              }
+
+              const staffSnaps = await Promise.all(
+                staffRefIds.map((id) => tx.get(doc(db!, 'staff', id)))
+              );
+              const staffList: StaffUser[] = [];
+              const uidsToCheck = new Set<string>();
+              staffSnaps.forEach((sSnap) => {
+                if (sSnap.exists()) {
+                  const sData = sSnap.data() as StaffUser;
+                  const sRec = { ...sData, id: sData.id || sSnap.id };
+                  staffList.push(sRec);
+                  const uidKey = sRec.authUid || sRec.id;
+                  if (uidKey && userRefIds.has(uidKey)) uidsToCheck.add(uidKey);
+                }
+              });
+
+              const usersByUid = new Map<string, any>();
+              if (uidsToCheck.size > 0) {
+                const uidArr = Array.from(uidsToCheck);
+                const uSnaps = await Promise.all(uidArr.map((u) => tx.get(doc(db!, 'users', u))));
+                uSnaps.forEach((uSnap, i) => {
+                  if (uSnap.exists()) usersByUid.set(uidArr[i], uSnap.data());
+                });
+              }
+
+              const eligible = resolveEligibleCounsellorsClientSide(staffList, usersByUid);
+              const cData = counterSnap.exists() ? counterSnap.data() : {};
+              const currentSeq =
+                typeof cData?.clientSeq === 'number' ? cData.clientSeq : BASELINE_FLOOR;
+              const nextSeq = Math.max(currentSeq, scannedMax, BASELINE_FLOOR) + 1;
+              const clientId = `GP-${String(nextSeq).padStart(4, '0')}`;
+              const secureKey = `sec_${clientId.toLowerCase().replace('-', '')}_${Math.random().toString(36).substring(2, 10)}`;
+              const now = new Date().toISOString();
+
+              const workloadMap = new Map<string, number>();
+              const activePool = this.clients.filter(
+                (cl) => isGenuineClient(cl) && cl.status !== 'Completed' && cl.status !== 'Closed'
+              );
+              for (const c of eligible) {
+                const count = activePool.filter((cl) => matchesCounsellorIdentity(cl, c as any)).length;
+                workloadMap.set(c.id, count);
+              }
+
+              const selected =
+                selectWorkloadBalancedRoundRobinCounsellor(
+                  eligible,
+                  workloadMap,
+                  cData?.roundRobinLastCounsellorId || null
+                ) ||
+                selectNextRoundRobinCounsellor(
+                  eligible,
+                  cData?.roundRobinLastCounsellorId || null
+                );
+
+              const newClientObj: any = cleanForFirestore({
+                id: clientId,
+                ...normalizedBiodata,
+                fullName: `${normalizedBiodata.firstName.trim()} ${normalizedBiodata.lastName.trim()}`.trim(),
+                registrationDate: now,
+                createdAt: now,
+                registeredAt: now,
+                status: 'Active',
+                currentStageId: stageId,
+                currentStageName: stageName,
+                nextAssessmentId,
+                nextAssessmentName,
+                nextAssessmentDueDate: now,
+                assignedCounsellorId: selected ? selected.id : null,
+                assignedCounsellorAuthUid: selected ? selected.authUid : null,
+                assignedCounsellorName: selected ? selected.name : null,
+                assignedCounsellorPhone: selected ? selected.phone : '',
+                assignedCounsellorWhatsApp: selected ? selected.whatsappNumber : '',
+                assignmentStatus: selected ? 'assigned' : 'unassigned_no_active_counsellor',
+                assignmentUpdatedAt: now,
+                assignmentNote: selected
+                  ? 'Automatically assigned via sequential round-robin rotation'
+                  : 'No eligible active counsellors available at registration; awaiting Super Admin assignment',
+                registrationRequestId: requestId,
+                lastActivityDate: now,
+                totalAssessmentsCompleted: 0,
+                totalAssessmentsOverdue: 0,
+                riskLevel: 'Medium',
+                secureAccessKey: secureKey,
+                isDemo: false,
+              });
+
+              // Phase 2: Atomic writes
+              const nextRRCount = selected
+                ? (typeof cData?.roundRobinAssignedCount === 'number' ? cData.roundRobinAssignedCount : 0) + 1
+                : cData?.roundRobinAssignedCount || 0;
+
+              const counterUpdate: Record<string, any> = {
+                clientSeq: nextSeq,
+                updatedAt: now,
+              };
+              if (selected) {
+                counterUpdate.roundRobinLastCounsellorId = selected.id;
+                counterUpdate.roundRobinLastCounsellorName = selected.name;
+                counterUpdate.roundRobinAssignedCount = nextRRCount;
+                counterUpdate.roundRobinLastAssignedAt = now;
+              }
+              tx.set(counterRef, counterUpdate, { merge: true });
+              if (selected) {
+                tx.set(
+                  doc(db!, 'staff', selected.id),
+                  { assignedClientsCount: (workloadMap.get(selected.id) ?? 0) + 1 },
+                  { merge: true }
+                );
+              }
+              tx.set(doc(db!, 'clients', clientId), newClientObj);
+              tx.set(lockRef, {
+                lockId: sanitizedLockId,
+                clientId,
+                authUid: biodata.authUid || null,
+                registrationRequestId: requestId,
+                assignedCounsellorId: selected ? selected.id : null,
+                createdAt: now,
+              });
+
+              let asgnRec: CounsellorAssignmentHistory | null = null;
+              let notifRec: NotificationLog | null = null;
+
+              if (selected) {
+                const asgnId = `asgn-rr-${Date.now()}-${nextSeq}`;
+                asgnRec = {
+                  id: asgnId,
+                  clientId,
+                  clientName: `${biodata.firstName} ${biodata.lastName}`.trim(),
+                  previousCounsellorId: '',
+                  previousCounsellorName: 'None (Initial Registration)',
+                  newCounsellorId: selected.id,
+                  newCounsellorAuthUid: selected.authUid,
+                  newCounsellorName: selected.name,
+                  changedById: currentUser?.id || 'system-round-robin',
+                  changedByName: currentUser?.name || 'Automatic Round-Robin Intake',
+                  changedAt: now,
+                  reason: `Automatic sequential round-robin intake assignment (position #${nextRRCount})`,
+                };
+                tx.set(doc(db!, 'counsellorAssignments', asgnId), cleanForFirestore(asgnRec));
+
+                const notifId = `notif-rr-${Date.now()}-${nextSeq}`;
+                notifRec = {
+                  id: notifId,
+                  clientId,
+                  clientName: `${biodata.firstName} ${biodata.lastName}`.trim(),
+                  channel: 'Dashboard',
+                  recipient: selected.email,
+                  recipientTarget: selected.authUid || selected.id,
+                  recipientUserId: selected.authUid || selected.id,
+                  counsellorId: selected.id,
+                  counsellorAuthUid: selected.authUid || selected.id,
+                  counsellorName: selected.name,
+                  subject: 'New Client Assigned',
+                  messageBody: `You have been assigned a new client, ${clientId}.`,
+                  triggerType: 'New Client Assigned',
+                  status: 'Sent',
+                  scheduledFor: now,
+                  sentAt: now,
+                  isRead: false,
+                  readBy: [],
+                };
+                tx.set(doc(db!, 'notifications', notifId), cleanForFirestore(notifRec));
+              } else {
+                const alertId = `notif-unassigned-${Date.now()}-${nextSeq}`;
+                notifRec = {
+                  id: alertId,
+                  clientId,
+                  clientName: `${biodata.firstName} ${biodata.lastName}`.trim(),
+                  channel: 'Dashboard',
+                  recipientRole: 'Super Admin',
+                  recipient: 'super-admin',
+                  recipientTarget: 'super-admin',
+                  subject: `Manual Assignment Required: ${clientId}`,
+                  messageBody: `New client ${biodata.firstName} ${biodata.lastName} (${clientId}) registered while zero eligible active counsellors were available. Safely kept unassigned for manual assignment.`,
+                  triggerType: 'Manual Assignment Required',
+                  severity: 'high',
+                  status: 'Sent',
+                  scheduledFor: now,
+                  sentAt: now,
+                  isRead: false,
+                  readBy: [],
+                };
+                tx.set(doc(db!, 'notifications', alertId), cleanForFirestore(notifRec));
+              }
+
+              return {
+                deduplicated: false,
+                client: normalizeClientRecord(newClientObj),
+                assignment: asgnRec,
+                notification: notifRec,
+              };
+            });
+
+            const registeredClient = txResult.client;
+            const idx = this.clients.findIndex((c) => c.id === registeredClient.id);
+            if (idx >= 0) this.clients[idx] = registeredClient;
+            else this.clients.unshift(registeredClient);
+            this.invalidateClientsCache();
+
+            if (txResult.assignment) this.counsellorAssignments.unshift(txResult.assignment);
+            if (txResult.notification) this.notifications.unshift(txResult.notification);
+
+            if (!txResult.deduplicated) {
+              this.enqueueWelcomeCommunicationsForClient(registeredClient, registeredClient.registrationDate);
+              if (registeredClient.assignedCounsellorId && txResult.notification?.id) {
+                this.dispatchCounsellorAssignmentEmail({
+                  notificationId: txResult.notification.id,
+                  clientId: registeredClient.id,
+                  counsellorId: registeredClient.assignedCounsellorId,
+                }).catch((e) => console.warn('[Email Dispatch] Registration email trigger notice:', e));
+              }
+              this.logAudit(
+                'REGISTER_CLIENT',
+                'Client',
+                registeredClient.id,
+                registeredClient.assignedCounsellorId
+                  ? `Client ${registeredClient.id} automatically assigned to ${registeredClient.assignedCounsellorName} via round-robin.`
+                  : `Client ${registeredClient.id} registered with zero active counsellors; saved unassigned.`
+              );
+            }
+
+            await authService.registerClientCredentials(
+              registeredClient.id,
+              registeredClient.email,
+              registeredClient.firstName,
+              registeredClient.lastName
+            );
+            this.notify();
+            return registeredClient;
+          }
+
+          // 2b. Self-registering Client fallback when server Admin SDK creds are absent:
+          //     Do NOT read stale local cache or invent an assignment! Save unassigned cleanly & notify Super Admin.
+          const clientId = await this.generateNextClientId();
+          const now = new Date().toISOString();
+          const BASELINE_FLOOR = 3000;
+          let candidateClient: any = {
+            id: clientId,
+            ...normalizedBiodata,
+            fullName: `${normalizedBiodata.firstName.trim()} ${normalizedBiodata.lastName.trim()}`.trim(),
+            registrationDate: now,
+            createdAt: now,
+            registeredAt: now,
+            status: 'Active',
+            currentStageId: stageId,
+            currentStageName: stageName,
+            nextAssessmentId,
+            nextAssessmentName,
+            nextAssessmentDueDate: now,
+            assignedCounsellorId: null,
+            assignedCounsellorAuthUid: null,
+            assignedCounsellorName: null,
+            assignedCounsellorPhone: '',
+            assignedCounsellorWhatsApp: '',
+            assignmentStatus: 'pending_super_admin_assignment',
+            assignmentUpdatedAt: now,
+            assignmentNote: 'Awaiting Super Admin assignment (server round-robin requires Firebase Admin SDK credentials)',
+            registrationRequestId: requestId,
+            lastActivityDate: now,
+            totalAssessmentsCompleted: 0,
+            totalAssessmentsOverdue: 0,
+            riskLevel: 'Medium',
+            secureAccessKey: `sec_${clientId.toLowerCase().replace('-', '')}_${Math.random().toString(36).substring(2, 10)}`,
+            isDemo: false,
+          };
+
+          let writeSuccess = false;
+          let attempts = 0;
+          while (!writeSuccess && attempts < 50) {
+            try {
+              const cleanPayload = cleanForFirestore(candidateClient);
+              await setDoc(doc(db, 'clients', cleanPayload.id), cleanPayload, { merge: true });
+              writeSuccess = true;
+            } catch (err: any) {
+              const isPermDenied = err?.code === 'permission-denied' || err?.message?.includes('permission-denied');
+              if (isPermDenied && attempts < 49) {
+                attempts++;
+                await new Promise((resolve) => setTimeout(resolve, 40 + Math.floor(Math.random() * 80)));
+                const match = candidateClient.id.match(/^GP-(\d+)$/i);
+                const currentNum = match ? parseInt(match[1], 10) : BASELINE_FLOOR;
+                const step = attempts <= 10 ? 1 : attempts <= 20 ? 5 : 25;
+                const nextNum = Math.max(BASELINE_FLOOR + 1, currentNum + step);
+                const nextId = `GP-${String(nextNum).padStart(4, '0')}`;
+                candidateClient = {
+                  ...candidateClient,
+                  id: nextId,
+                  secureAccessKey: `sec_${nextId.toLowerCase().replace('-', '')}_${Math.random().toString(36).substring(2, 10)}`,
+                };
+                continue;
+              }
+              throw new Error(
+                isPermDenied
+                  ? 'Firestore Authorization Error (permission-denied): Security rules rejected creating client document for this authenticated account.'
+                  : `Failed to save client record to Firestore database (${err?.code || err?.message || err}).`
+              );
             }
           }
-        } catch (err: any) {
-          console.error(`[Firestore] Register client sync error for ID ${candidateClient.id}:`, err);
-          const isPermDenied = err?.code === 'permission-denied' || err?.message?.includes('permission-denied');
 
-          // If permission-denied occurred on an unowned candidate ID (document already exists in Firestore),
-          // increment candidate sequence and retry up to 50 times!
-          if (isPermDenied && attempts < 49 && !existingClient) {
-            attempts++;
-            // Jitter delay to prevent concurrent registrants from retrying in lockstep
-            await new Promise((resolve) => setTimeout(resolve, 40 + Math.floor(Math.random() * 80)));
-            const match = candidateClient.id.match(/^GP-(\d+)$/i);
-            const currentNum = match ? parseInt(match[1], 10) : BASELINE_FLOOR;
-            const nextNum = Math.max(BASELINE_FLOOR + 1, currentNum + 1);
-            const nextId = `GP-${String(nextNum).padStart(4, '0')}`;
-            localStorage.setItem('gp_last_client_seq', String(nextNum));
-            console.warn(`[Firestore] Collision detected on ${candidateClient.id}. Retrying with next available candidate ${nextId} (attempt ${attempts + 1})...`);
-            candidateClient = {
-              ...candidateClient,
-              id: nextId,
-            };
-            continue;
-          }
-
-          if (isPermDenied) {
-            throw new Error('Firestore Authorization Error (permission-denied): Security rules rejected creating client document for this authenticated account.');
-          }
-          throw new Error(`Failed to save client record to Firestore database (${err?.code || err?.message || err}).`);
+          const savedClient = normalizeClientRecord(candidateClient);
+          this.clients.unshift(savedClient);
+          this.invalidateClientsCache();
+          this.enqueueWelcomeCommunicationsForClient(savedClient, now);
+          this.queueNotification({
+            clientId: savedClient.id,
+            clientName: `${savedClient.firstName} ${savedClient.lastName}`.trim(),
+            channel: 'Dashboard',
+            recipientRole: 'Super Admin',
+            recipient: 'super-admin',
+            recipientTarget: 'super-admin',
+            subject: `Manual Assignment Required: ${savedClient.id}`,
+            messageBody: `New client ${savedClient.firstName} ${savedClient.lastName} (${savedClient.id}) registered without automated counsellor assignment because server-side round-robin requires Firebase Admin SDK credentials.`,
+            triggerType: 'Manual Assignment Required',
+            severity: 'high',
+            status: 'Sent',
+            scheduledFor: now,
+            sentAt: now,
+          });
+          this.logAudit(
+            'REGISTER_CLIENT',
+            'Client',
+            savedClient.id,
+            `Client ${savedClient.firstName} ${savedClient.lastName} registered safely as pending_super_admin_assignment.`
+          );
+          await authService.registerClientCredentials(
+            savedClient.id,
+            savedClient.email,
+            savedClient.firstName,
+            savedClient.lastName
+          );
+          this.notify();
+          return savedClient;
         }
       }
-    }
 
-    // Only once Firestore write is confirmed, update in-memory and local state
-    const existingIndex = this.clients.findIndex((c) => c.id === newClient.id);
-    if (existingIndex >= 0) {
-      this.clients[existingIndex] = newClient;
-    } else {
+      // =========================================================================
+      // 3. NON-FIREBASE / OFFLINE FALLBACK (Local mode only)
+      // =========================================================================
+      const clientId = await this.generateNextClientId();
+      const now = new Date().toISOString();
+      const eligibleOffline = this.staff
+        .filter((s) => isStaffCounsellorEligible(s))
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      const lastOfflineId = typeof localStorage !== 'undefined' ? localStorage.getItem('gp_rr_last_counsellor_id') : null;
+      const assignedCounsellor = selectNextRoundRobinCounsellor(eligibleOffline, lastOfflineId);
+      if (assignedCounsellor && typeof localStorage !== 'undefined') {
+        localStorage.setItem('gp_rr_last_counsellor_id', assignedCounsellor.id);
+      }
+
+      const newClient: Client = {
+        id: clientId,
+        ...biodata,
+        fullName: `${biodata.firstName.trim()} ${biodata.lastName.trim()}`.trim(),
+        registrationDate: now,
+        createdAt: now,
+        registeredAt: now,
+        status: 'Active',
+        currentStageId: stageId,
+        currentStageName: stageName,
+        nextAssessmentId,
+        nextAssessmentName,
+        nextAssessmentDueDate: now,
+        assignedCounsellorId: assignedCounsellor?.id,
+        assignedCounsellorAuthUid: assignedCounsellor ? (assignedCounsellor.authUid || assignedCounsellor.id) : undefined,
+        assignedCounsellorName: assignedCounsellor?.name,
+        assignedCounsellorPhone: assignedCounsellor?.phone,
+        assignedCounsellorWhatsApp: assignedCounsellor?.whatsappNumber || assignedCounsellor?.phone,
+        assignmentStatus: assignedCounsellor ? 'assigned' : 'unassigned_no_active_counsellor',
+        assignmentUpdatedAt: now,
+        registrationRequestId: requestId,
+        lastActivityDate: now,
+        totalAssessmentsCompleted: 0,
+        totalAssessmentsOverdue: 0,
+        riskLevel: 'Medium',
+        secureAccessKey: `sec_${clientId.toLowerCase().replace('-', '')}_${Math.random().toString(36).substring(2, 10)}`,
+        isDemo: false,
+      };
+
       this.clients.unshift(newClient);
+      this.invalidateClientsCache();
+      this.enqueueWelcomeCommunicationsForClient(newClient, now);
+      this.logAudit('REGISTER_CLIENT', 'Client', newClient.id, `Client ${newClient.firstName} ${newClient.lastName} registered.`);
+      await authService.registerClientCredentials(newClient.id, newClient.email, newClient.firstName, newClient.lastName);
+      this.notify();
+      return newClient;
+    } finally {
+      this.inFlightRegistrations.delete(lockKey);
+      const dur = perfMonitor.end('registerClient');
+      monitoringService.recordSlowOperation('dataService.registerClient', dur);
     }
-
-    // Create a welcoming notification
-    this.queueNotification({
-      clientId: newClient.id,
-      clientName: `${newClient.firstName} ${newClient.lastName}`,
-      channel: 'Email',
-      recipient: newClient.email,
-      subject: 'Welcome to GamblePause Initiative Africa',
-      messageBody: `Hello ${newClient.firstName},\n\nThank you for taking the courageous first step with GamblePause. Your registration has been received and your unique client record is created.\n\nYour Initial Assessment is ready now. Please complete it here: https://gamblepause.org/assess/${newClient.secureAccessKey}\n\nWe are walking this journey with you.\n\nWarmly,\nGamblePause Initiative Africa`,
-      triggerType: 'Welcome',
-      status: 'Queued',
-      scheduledFor: now,
-    });
-
-    // Also queue an SMS welcome simulation
-    this.queueNotification({
-      clientId: newClient.id,
-      clientName: `${newClient.firstName} ${newClient.lastName}`,
-      channel: 'SMS',
-      recipient: newClient.phone,
-      messageBody: `GamblePause Africa: Welcome ${newClient.firstName}. Your assessment link is ready: https://gamblepause.org/a/${newClient.secureAccessKey}. We are here to support you.`,
-      triggerType: 'Welcome',
-      status: 'Queued',
-      scheduledFor: now,
-    });
-
-    // Authoritatively create Counsellor Assignment Record and In-App Notification for assigned counsellor
-    if (newClient.assignedCounsellorId) {
-      const counsellorStaff = this.staff.find((s) => s.id === newClient.assignedCounsellorId);
-      const assignedCounsellorName = newClient.assignedCounsellorName || counsellorStaff?.name || 'Counsellor';
-      const counsellorEmail = counsellorStaff?.email || '';
-
-      const assignmentRecord: CounsellorAssignmentHistory = {
-        id: `asgn-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        clientId: newClient.id,
-        clientName: `${newClient.firstName} ${newClient.lastName}`,
-        previousCounsellorId: '',
-        previousCounsellorName: 'None (Initial Registration)',
-        newCounsellorId: newClient.assignedCounsellorId,
-        newCounsellorName: assignedCounsellorName,
-        changedById: biodata.authUid || 'system-intake',
-        changedByName: 'Initial Intake Registration',
-        changedAt: now,
-        reason: 'Initial intake assignment',
-      };
-
-      const notifTitle = 'New Client Assigned';
-      const notifBody = `You have been assigned a new client, ${newClient.id}.`;
-      const counsellorNotification: NotificationLog = {
-        id: `notif-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        clientId: newClient.id,
-        clientName: `${newClient.firstName} ${newClient.lastName}`,
-        channel: 'Dashboard' as any,
-        recipient: counsellorEmail,
-        recipientTarget: newClient.assignedCounsellorId,
-        recipientUserId: newClient.assignedCounsellorId,
-        counsellorId: newClient.assignedCounsellorId,
-        counsellorName: assignedCounsellorName,
-        subject: notifTitle,
-        messageBody: notifBody,
-        triggerType: notifTitle,
-        status: 'Sent',
-        scheduledFor: now,
-        sentAt: now,
-        isRead: false,
-      };
-
-      if (db && isFirebaseConfigured) {
-        try {
-          await setDoc(doc(db, 'counsellorAssignments', assignmentRecord.id), cleanForFirestore(assignmentRecord));
-          await setDoc(doc(db, 'notifications', counsellorNotification.id), cleanForFirestore(counsellorNotification));
-          console.log(`[Firestore] Initial counsellor assignment & notification created for client ${newClient.id}`);
-        } catch (err: any) {
-          console.warn('[Firestore] Notice persisting initial counsellor assignment/notification:', err?.message || err);
-        }
-      }
-
-      this.counsellorAssignments.unshift(assignmentRecord);
-      this.notifications.unshift(counsellorNotification);
-
-      // Asynchronously trigger server-side email without blocking registration flow
-      this.dispatchCounsellorAssignmentEmail({
-        notificationId: counsellorNotification.id,
-        clientId: newClient.id,
-        counsellorId: newClient.assignedCounsellorId,
-      }).catch((e) => console.warn('[Email Dispatch] Registration email trigger notice:', e));
-    }
-
-    this.logAudit('REGISTER_CLIENT', 'Client', newClient.id, `Client ${newClient.firstName} ${newClient.lastName} registered successfully.`);
-    this.saveToStorage();
-
-    // Dispatch to shared backend for cross-device multi-phone sync
-    try {
-      fetch('/api/clients', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newClient),
-      }).catch((e) => console.warn('[Backend] Register client sync error:', e));
-    } catch (e) {
-      console.warn('[Backend] Fetch client register error:', e);
-    }
-
-    // Automatically provision client login credentials in authService
-    await authService.registerClientCredentials(
-      newClient.id,
-      newClient.email,
-      newClient.firstName,
-      newClient.lastName,
-      'Gamblepause'
-    );
-
-    return newClient;
   }
 
   public async updateClientStatus(clientId: string, status: ClientStatus, noteReason?: string): Promise<{ success: boolean; error?: string }> {
@@ -2130,21 +3315,13 @@ class DataService {
         `Status changed from ${oldStatus} to ${status}. Reason / Context: ${noteReason}`,
         undefined,
         ['Status Change']
-      );
+      ).catch((e) => {
+        console.warn('[DataService] Optional status-change note write failed:', e?.message || e);
+      });
     }
 
+    this.invalidateClientsCache();
     this.logAudit('UPDATE_CLIENT_STATUS', 'Client', clientId, `Changed status from ${oldStatus} to ${status}`);
-    this.saveToStorage();
-
-    try {
-      fetch(`/api/clients/${clientId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status }),
-      }).catch((e) => console.warn('[Backend] Update status sync error:', e));
-    } catch (e) {
-      console.warn('[Backend] Fetch update status error:', e);
-    }
 
     if (oldStatus !== status) {
       this.statusListeners.forEach((listener) => {
@@ -2156,6 +3333,7 @@ class DataService {
       });
     }
 
+    this.notify();
     return { success: true };
   }
 
@@ -2205,14 +3383,14 @@ class DataService {
       return { success: false, error: `Staff member ${staffId} not found.` };
     }
 
-    if (staff.role !== 'Counsellor' || staff.active === false) {
+    if (!isStaffCounsellorEligible(staff)) {
       return { success: false, error: 'Only active counsellors can be assigned to clients.' };
     }
 
     const currentUser = authService.getCurrentUser();
     const isSuperAdmin = currentUser && (
       currentUser.role === 'Super Admin' ||
-      ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org'].includes(currentUser.email.toLowerCase())
+      ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org', 'stevobenjo@gmail.com'].includes(currentUser.email.toLowerCase())
     );
 
     if (!isSuperAdmin) {
@@ -2224,8 +3402,11 @@ class DataService {
     const isReassignment = !!previousCounsellorId && previousCounsellorId !== staff.id;
     const prevStaff = this.staff.find((s) => s.id === previousCounsellorId);
     const previousCounsellorName = prevStaff?.name || client.assignedCounsellorName || (previousCounsellorId ? 'Previous Counsellor' : 'None (Initial Registration)');
+    const targetAuthUid = staff.authUid || staff.id;
+    const prevAuthUid = prevStaff?.authUid || client.assignedCounsellorAuthUid || previousCounsellorId || '';
 
     const assignerName = currentUser?.name || 'Super User';
+    const now = new Date().toISOString();
 
     // 1. Permanent assignment history record
     const assignmentRecord: CounsellorAssignmentHistory = {
@@ -2233,13 +3414,15 @@ class DataService {
       clientId: client.id,
       clientName: `${client.firstName} ${client.lastName}`,
       previousCounsellorId: previousCounsellorId || '',
+      previousCounsellorAuthUid: prevAuthUid,
       previousCounsellorName,
       newCounsellorId: staff.id,
+      newCounsellorAuthUid: targetAuthUid,
       newCounsellorName: staff.name,
       changedById: currentUser.id,
       changedByName: assignerName,
-      changedAt: new Date().toISOString(),
-      reason: reason?.trim() || (isReassignment ? 'Clinical workload rebalancing' : 'Initial intake assignment'),
+      changedAt: now,
+      reason: reason?.trim() || (isReassignment ? 'Clinical workload rebalancing' : 'Manual Super Admin assignment'),
     };
 
     // 2. Notification for new counsellor ONLY (strictly targeted to this counsellor's user ID)
@@ -2254,37 +3437,40 @@ class DataService {
       clientName: `${client.firstName} ${client.lastName}`,
       channel: 'Dashboard' as any,
       recipient: staff.email,
-      recipientTarget: staff.id,
-      recipientUserId: staff.id,
+      recipientTarget: targetAuthUid,
+      recipientUserId: targetAuthUid,
       counsellorId: staff.id,
+      counsellorAuthUid: targetAuthUid,
       counsellorName: staff.name,
       subject: notifTitle,
       messageBody: notifBody,
       triggerType: notifTitle,
       status: 'Sent',
-      scheduledFor: new Date().toISOString(),
-      sentAt: new Date().toISOString(),
+      scheduledFor: now,
+      sentAt: now,
       isRead: false,
     };
 
     let prevNotif: NotificationLog | null = null;
     if (isReassignment && previousCounsellorId && prevStaff) {
+      const prevNotifTarget = prevStaff.authUid || prevStaff.id;
       prevNotif = {
         id: `notif-prev-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
         clientId: client.id,
         clientName: `${client.firstName} ${client.lastName}`,
         channel: 'Dashboard' as any,
         recipient: prevStaff.email,
-        recipientTarget: prevStaff.id,
-        recipientUserId: prevStaff.id,
+        recipientTarget: prevNotifTarget,
+        recipientUserId: prevNotifTarget,
         counsellorId: prevStaff.id,
+        counsellorAuthUid: prevNotifTarget,
         counsellorName: prevStaff.name,
         subject: 'Client Reassigned to Another Counsellor',
         messageBody: `${client.id} has been transferred to counsellor ${staff.name} by ${assignerName}. Reason: ${assignmentRecord.reason}`,
         triggerType: 'Client Reassigned',
         status: 'Sent',
-        scheduledFor: new Date().toISOString(),
-        sentAt: new Date().toISOString(),
+        scheduledFor: now,
+        sentAt: now,
         isRead: false,
       };
     }
@@ -2295,10 +3481,14 @@ class DataService {
         const clientRef = doc(db, 'clients', client.id);
         await updateDoc(clientRef, cleanForFirestore({
           assignedCounsellorId: staff.id,
+          assignedCounsellorAuthUid: targetAuthUid,
           assignedCounsellorName: staff.name,
           assignedCounsellorPhone: staff.phone || '',
           assignedCounsellorWhatsApp: staff.whatsappNumber || staff.phone || '',
-          lastActivityDate: new Date().toISOString(),
+          assignmentStatus: isReassignment ? 'reassigned' : 'assigned',
+          assignmentUpdatedAt: now,
+          assignmentNote: assignmentRecord.reason,
+          lastActivityDate: now,
         }));
 
         await setDoc(doc(db, 'counsellorAssignments', assignmentRecord.id), cleanForFirestore(assignmentRecord));
@@ -2317,10 +3507,14 @@ class DataService {
 
     // 4. Update in-memory state only after Firestore acknowledges write
     client.assignedCounsellorId = staff.id;
+    client.assignedCounsellorAuthUid = targetAuthUid;
     client.assignedCounsellorName = staff.name;
     client.assignedCounsellorPhone = staff.phone || '';
     client.assignedCounsellorWhatsApp = staff.whatsappNumber || staff.phone || '';
-    client.lastActivityDate = new Date().toISOString();
+    client.assignmentStatus = isReassignment ? 'reassigned' : 'assigned';
+    client.assignmentUpdatedAt = now;
+    client.assignmentNote = assignmentRecord.reason;
+    client.lastActivityDate = now;
 
     this.counsellorAssignments.unshift(assignmentRecord);
     this.notifications.unshift(counsellorNotification);
@@ -2350,6 +3544,8 @@ class DataService {
       }).catch((err) => console.warn('[Email Dispatch] Previous counsellor transfer email notice:', err));
     }
 
+    this.invalidateClientsCache();
+
     // 5. Audit log
     this.logAudit(
       isReassignment ? 'REASSIGN_COUNSELLOR' : 'ASSIGN_COUNSELLOR',
@@ -2358,26 +3554,418 @@ class DataService {
       `Reassigned client from ${previousCounsellorName} to ${staff.name} by ${assignerName}${reason ? `. Reason: ${reason}` : ''}`
     );
 
-    // 6. Dispatch to shared backend for cross-device synchronization
-    try {
-      fetch(`/api/clients/${clientId}/assign-counsellor`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ counsellorId: staff.id, reason: assignmentRecord.reason }),
-      }).catch((err) => console.warn('[Backend] Counsellor assignment sync notice:', err));
-    } catch (err) {
-      console.warn('[Backend] Fetch exception:', err);
-    }
-
-    // 7. Persist to storage and notify listeners
-    this.saveToStorage();
+    // 6. Notify listeners
     this.notify();
 
     return { success: true, assignment: assignmentRecord };
   }
 
   public getActiveCounsellors(): StaffUser[] {
-    return this.staff.filter((s) => s.role === 'Counsellor' && s.active !== false);
+    return this.staff
+      .filter((s) => isStaffCounsellorEligible(s))
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }
+
+  private assertBulkAssignSuperAdminAuth(): { ok: true; idTokenPromise: Promise<string> } | { ok: false; error: string; code: string } {
+    const currentUser = authService.getCurrentUser();
+    const isSuperAdmin =
+      currentUser &&
+      (currentUser.role === 'Super Admin' ||
+        ['ayodejiharbiodun24@gmail.com', 'ladipo.abiose@gamblepause.org', 'stevobenjo@gmail.com'].includes(
+          (currentUser.email || '').toLowerCase()
+        ));
+
+    if (!isSuperAdmin) {
+      return {
+        ok: false,
+        code: 'FORBIDDEN_SUPER_ADMIN_ONLY',
+        error: 'Unauthorized: Bulk automatic client assignment is strictly restricted to Super Admins.',
+      };
+    }
+
+    const fbUser = auth?.currentUser;
+    if (!fbUser) {
+      return {
+        ok: false,
+        code: 'AUTH_SESSION_UNAVAILABLE',
+        error: 'Authentication session unavailable. Please sign in again as Super Admin before executing bulk assignment.',
+      };
+    }
+
+    return { ok: true, idTokenPromise: fbUser.getIdToken(true) };
+  }
+
+  private async callBulkAssignApi<T = any>(
+    body: Record<string, any>,
+    actionLabel: string,
+    timeoutMs: number = 30000
+  ): Promise<{ ok: true; payload: T } | { ok: false; status: number; code?: string; error: string }> {
+    const authCheck = this.assertBulkAssignSuperAdminAuth();
+    if (!authCheck.ok) {
+      return { ok: false, status: 403, code: authCheck.code, error: authCheck.error };
+    }
+
+    let endpointUrl = '';
+    let endpointLabel = '/api/admin/bulk-assign-clients';
+    try {
+      endpointUrl = resolveApiUrl('/api/admin/bulk-assign-clients');
+      endpointLabel = describeApiTarget('/api/admin/bulk-assign-clients');
+    } catch (configErr: any) {
+      return {
+        ok: false,
+        status: 0,
+        code: 'API_BASE_URL_INVALID',
+        error: configErr?.message || 'Invalid VITE_API_BASE_URL configuration.',
+      };
+    }
+
+    const idToken = await authCheck.idTokenPromise;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const resp = await fetch(endpointUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      const rawText = await resp.text();
+      const trimmed = rawText.trimStart().toLowerCase();
+
+      // Strict guard: never treat an HTTP 200 HTML SPA fallback as a valid backend response
+      if (
+        contentType.includes('text/html') ||
+        trimmed.startsWith('<!doctype') ||
+        trimmed.startsWith('<html')
+      ) {
+        return {
+          ok: false,
+          status: resp.status,
+          code: 'NON_JSON_HTML_FALLBACK',
+          error: `Backend API unreachable at ${endpointLabel}: ${actionLabel} received an HTML page instead of JSON (HTTP ${resp.status}). This host is serving static frontend fallback rather than live backend API routes.`,
+        };
+      }
+
+      let payload: any = null;
+      try {
+        payload = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        return {
+          ok: false,
+          status: resp.status,
+          code: 'INVALID_JSON_RESPONSE',
+          error: `Backend API at ${endpointLabel} returned malformed non-JSON payload (HTTP ${resp.status}) during ${actionLabel}.`,
+        };
+      }
+
+      if (!resp.ok || !payload || payload.success !== true) {
+        return {
+          ok: false,
+          status: resp.status,
+          code: payload?.code || `HTTP_${resp.status}`,
+          error:
+            payload?.error ||
+            `Server at ${endpointLabel} rejected ${actionLabel} with HTTP ${resp.status}.`,
+        };
+      }
+
+      return { ok: true, payload: payload as T };
+    } catch (err: any) {
+      const isAbort = err?.name === 'AbortError';
+      return {
+        ok: false,
+        status: isAbort ? 504 : 0,
+        code: isAbort ? 'REQUEST_TIMEOUT' : 'NETWORK_ERROR',
+        error: isAbort
+          ? `${actionLabel} timed out after ${Math.round(timeoutMs / 1000)}s. Your checkpoint progress is preserved in Firestore so you can safely resume.`
+          : `Failed to reach authoritative bulk-assignment endpoint (${endpointLabel}) during ${actionLabel}: ${err?.message || err}`,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  public async previewBulkAssignment(): Promise<{
+    success: boolean;
+    report?: BulkAssignmentReport;
+    resumableJob?: BulkAssignmentJobSummary | null;
+    latestJob?: BulkAssignmentJobSummary | null;
+    error?: string;
+    code?: string;
+  }> {
+    const res = await this.callBulkAssignApi<{
+      success: boolean;
+      report: BulkAssignmentReport;
+      resumableJob?: BulkAssignmentJobSummary | null;
+      latestJob?: BulkAssignmentJobSummary | null;
+    }>({ action: 'preview', dryRun: true }, 'bulk assignment audit & preview', 30000);
+
+    if (!res.ok || !res.payload?.report) {
+      return {
+        success: false,
+        code: res.ok ? 'INVALID_PREVIEW_PAYLOAD' : res.code,
+        error: res.ok ? 'Preview response omitted required audit report.' : res.error,
+      };
+    }
+
+    return {
+      success: true,
+      report: res.payload.report,
+      resumableJob: res.payload.resumableJob || null,
+      latestJob: res.payload.latestJob || null,
+    };
+  }
+
+  /**
+   * Executes or resumes the persistent, checkpointed, idempotent server-side bulk assignment job:
+   *  1. start (creates persistent /bulkAssignmentJobs/{jobId} + lock) OR uses resumeJobId
+   *  2. step (commits <= 50 clients per atomic transaction with transient retry + backoff + live progress)
+   *  3. finalize (independently re-reads Firestore /clients to confirm remainingUnassignedCount & breakdowns)
+   * Strictly refuses to report success unless payload.verified === true and a verified report is returned.
+   */
+  public async bulkAssignUnassignedClients(options?: {
+    dryRun?: boolean;
+    resumeJobId?: string;
+    batchSize?: number;
+    onProgress?: (progress: {
+      phase: 'starting' | 'processing' | 'verifying' | 'completed';
+      job?: BulkAssignmentJobSummary;
+      message: string;
+    }) => void;
+  }): Promise<{
+    success: boolean;
+    report?: BulkAssignmentReport;
+    resumableJob?: BulkAssignmentJobSummary | null;
+    latestJob?: BulkAssignmentJobSummary | null;
+    error?: string;
+    code?: string;
+  }> {
+    if (options?.dryRun) {
+      return this.previewBulkAssignment();
+    }
+
+    let activeJob!: BulkAssignmentJobSummary;
+
+    try {
+      if (options?.resumeJobId) {
+        options.onProgress?.({
+          phase: 'starting',
+          message: `Checking saved checkpoint for job ${options.resumeJobId}...`,
+        });
+        const statusRes = await this.callBulkAssignApi<{
+          success: boolean;
+          latestJob: BulkAssignmentJobSummary | null;
+          report?: BulkAssignmentReport | null;
+        }>({ action: 'status', jobId: options.resumeJobId }, 'resume checkpoint check', 20000);
+
+        if (!statusRes.ok || !statusRes.payload.latestJob) {
+          return {
+            success: false,
+            code: statusRes.ok ? 'BULK_JOB_NOT_FOUND' : statusRes.code,
+            error: statusRes.ok ? `Checkpoint job ${options.resumeJobId} was not found.` : statusRes.error,
+          };
+        }
+
+        if (statusRes.payload.latestJob.verified && statusRes.payload.report) {
+          options.onProgress?.({
+            phase: 'completed',
+            job: statusRes.payload.latestJob,
+            message: statusRes.payload.report.message,
+          });
+          return {
+            success: true,
+            report: statusRes.payload.report,
+            latestJob: statusRes.payload.latestJob,
+          };
+        }
+        activeJob = statusRes.payload.latestJob;
+      } else {
+        options?.onProgress?.({
+          phase: 'starting',
+          message: 'Acquiring bulk assignment lock and auditing Firestore records...',
+        });
+
+        const startRes = await this.callBulkAssignApi<{
+          success: boolean;
+          verified?: boolean;
+          completedImmediately?: boolean;
+          job: BulkAssignmentJobSummary;
+          report?: BulkAssignmentReport | null;
+        }>(
+          { action: 'start', batchSize: options?.batchSize || 50 },
+          'start bulk assignment job',
+          30000
+        );
+
+        if (!startRes.ok || !startRes.payload.job) {
+          return {
+            success: false,
+            code: startRes.ok ? 'INVALID_START_PAYLOAD' : startRes.code,
+            error: startRes.ok ? 'Start job response missing job state.' : startRes.error,
+          };
+        }
+
+        activeJob = startRes.payload.job;
+
+        if (startRes.payload.completedImmediately && startRes.payload.report) {
+          if (
+            activeJob.status === 'failed' &&
+            startRes.payload.report.activeCounsellorsCount === 0 &&
+            activeJob.previouslyUnassignedCount > 0
+          ) {
+            return {
+              success: false,
+              code: 'NO_ACTIVE_COUNSELLORS',
+              error: startRes.payload.report.message,
+              report: startRes.payload.report,
+            };
+          }
+          options?.onProgress?.({
+            phase: 'completed',
+            job: activeJob,
+            message: startRes.payload.report.message,
+          });
+          return {
+            success: true,
+            report: startRes.payload.report,
+            latestJob: activeJob,
+          };
+        }
+      }
+
+      // 2. Process checkpointed batches sequentially with controlled exponential backoff + jitter on transient network failures
+      let hasMore = activeJob.processedCount < activeJob.previouslyUnassignedCount;
+      while (hasMore) {
+        const currentJob: BulkAssignmentJobSummary = activeJob;
+        const nextBatchNum = Math.min(currentJob.totalBatches, currentJob.completedBatches + 1);
+        options?.onProgress?.({
+          phase: 'processing',
+          job: currentJob,
+          message: `Executing batch ${nextBatchNum} of ${Math.max(1, currentJob.totalBatches)} (${currentJob.processedCount}/${currentJob.previouslyUnassignedCount} clients processed)...`,
+        });
+
+        let stepSucceeded = false;
+        let lastStepErr: { code?: string; error: string; status: number } | null = null;
+        const MAX_STEP_RETRIES = 2;
+
+        type StepPayload = {
+          success: boolean;
+          job: BulkAssignmentJobSummary;
+          hasMore: boolean;
+          report?: BulkAssignmentReport | null;
+        };
+
+        for (let attempt = 0; attempt <= MAX_STEP_RETRIES; attempt++) {
+          const stepRes = await this.callBulkAssignApi<StepPayload>(
+            { action: 'step', jobId: currentJob.jobId },
+            `batch ${nextBatchNum} execution`,
+            30000
+          );
+
+          if (stepRes.ok && stepRes.payload.job) {
+            activeJob = stepRes.payload.job;
+            hasMore = Boolean(stepRes.payload.hasMore);
+            stepSucceeded = true;
+            if (stepRes.payload.report && activeJob.verified) {
+              return {
+                success: true,
+                report: stepRes.payload.report,
+                latestJob: activeJob,
+              };
+            }
+            break;
+          }
+
+          lastStepErr = {
+            code: stepRes.ok ? 'INVALID_STEP_PAYLOAD' : stepRes.code,
+            error: stepRes.ok ? 'Invalid batch step response.' : stepRes.error,
+            status: stepRes.ok ? 500 : stepRes.status,
+          };
+
+          const isRetryable =
+            lastStepErr.status === 0 ||
+            lastStepErr.status === 502 ||
+            lastStepErr.status === 503 ||
+            lastStepErr.status === 504 ||
+            lastStepErr.code === 'REQUEST_TIMEOUT' ||
+            lastStepErr.code === 'NETWORK_ERROR';
+
+          if (!isRetryable || attempt >= MAX_STEP_RETRIES) {
+            break;
+          }
+
+          const waitMs = Math.round(700 * Math.pow(2, attempt) * (0.8 + Math.random() * 0.4));
+          await new Promise((r) => setTimeout(r, waitMs));
+        }
+
+        if (!stepSucceeded) {
+          return {
+            success: false,
+            code: lastStepErr?.code || 'BATCH_STEP_FAILED',
+            error: lastStepErr?.error || 'Batch execution failed unexpectedly.',
+            resumableJob: activeJob,
+          };
+        }
+      }
+
+      // 3. Authoritative post-run Firestore verification & finalize
+      options?.onProgress?.({
+        phase: 'verifying',
+        job: activeJob,
+        message: 'Running independent post-run Firestore verification & updating caseload counters...',
+      });
+
+      const finalRes = await this.callBulkAssignApi<{
+        success: boolean;
+        verified?: boolean;
+        job: BulkAssignmentJobSummary;
+        report: BulkAssignmentReport;
+      }>({ action: 'finalize', jobId: activeJob.jobId }, 'post-run verification & finalize', 30000);
+
+      if (!finalRes.ok || finalRes.payload.verified !== true || !finalRes.payload.report) {
+        return {
+          success: false,
+          code: finalRes.ok ? 'VERIFICATION_INCOMPLETE' : finalRes.code,
+          error: finalRes.ok
+            ? 'Final verification response did not confirm Firestore state.'
+            : finalRes.error,
+          resumableJob: activeJob,
+        };
+      }
+
+      // Refresh authoritative client-side directory/assignments after Firestore verification succeeds
+      await Promise.allSettled([
+        this.syncStaffFromFirestore(true),
+        this.ensureAssignmentsLoaded(true),
+      ]);
+      this.invalidateClientsCache();
+      this.notify();
+
+      options?.onProgress?.({
+        phase: 'completed',
+        job: finalRes.payload.job,
+        message: finalRes.payload.report.message,
+      });
+
+      return {
+        success: true,
+        report: finalRes.payload.report,
+        latestJob: finalRes.payload.job,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: `Bulk assignment failed unexpectedly: ${err?.message || err}`,
+        resumableJob: activeJob || null,
+      };
+    }
   }
 
   public async setStaffStatus(
@@ -2423,15 +4011,21 @@ class DataService {
       }
     }
 
-    // 2. Disable/Enable Firebase Authentication account and server credentials
-    try {
-      await fetch(`/api/staff/${staffId}/set-status`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ active, status: statusStr, authUid, adminUid }),
-      });
-    } catch (e) {
-      console.warn('[dataService] Backend staff status patch notice:', e);
+    // 2. Disable/Enable Firebase Authentication account server-side when Admin credentials are configured
+    if (member.authUid && auth.currentUser) {
+      try {
+        const idToken = await auth.currentUser.getIdToken();
+        await fetch(resolveApiUrl('/api/admin/set-auth-status'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ authUid: member.authUid, active }),
+        });
+      } catch (e) {
+        console.warn('[dataService] Firebase Auth status update notice:', e);
+      }
     }
 
     // 3. Sync with authService
@@ -2448,7 +4042,6 @@ class DataService {
     // 5. Reconcile UI and local state only after Firestore acknowledges write
     member.active = active;
     member.status = statusStr as any;
-    this.saveToStorage();
     this.notify();
 
     return { success: true };
@@ -2520,7 +4113,7 @@ class DataService {
         if (auth.currentUser) {
           idToken = await auth.currentUser.getIdToken();
         }
-        const res = await fetch('/api/admin/delete-auth-user', {
+        const res = await fetch(resolveApiUrl('/api/admin/delete-auth-user'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -2539,14 +4132,14 @@ class DataService {
       }
     }
 
-    // 4. Clean up in-memory & local state
+    // 4. Clean up in-memory state
     this.clients = this.clients.filter((c) => c.id !== client.id);
+    this.invalidateClientsCache();
     this.submissions = this.submissions.filter((s) => s.clientId !== client.id);
     this.caseNotes = this.caseNotes.filter((n) => n.clientId !== client.id);
     this.counsellorAssignments = this.counsellorAssignments.filter((a) => a.clientId !== client.id);
     this.notifications = this.notifications.filter((n) => n.clientId !== client.id);
 
-    this.saveToStorage();
     this.notify();
 
     let message = `Client record "${clientName}" (${client.id}) has been permanently deleted from Cloud Firestore.`;
@@ -2648,7 +4241,7 @@ class DataService {
         if (auth.currentUser) {
           idToken = await auth.currentUser.getIdToken();
         }
-        const res = await fetch('/api/admin/delete-auth-user', {
+        const res = await fetch(resolveApiUrl('/api/admin/delete-auth-user'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -2823,7 +4416,7 @@ class DataService {
       if (auth.currentUser) {
         idToken = await auth.currentUser.getIdToken().catch(() => '');
       }
-      await fetch('/api/admin/remove-duplicate-staff', {
+      await fetch(resolveApiUrl('/api/admin/remove-duplicate-staff'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2888,17 +4481,15 @@ class DataService {
     }
 
     const matchesThisCounsellor = (c: Client) => {
-      if (c.assignedCounsellorId && (c.assignedCounsellorId === member.id || (member.authUid && c.assignedCounsellorId === member.authUid))) {
-        return true;
+      const assignedUid = (c.assignedCounsellorAuthUid || '').trim();
+      if (assignedUid) {
+        return Boolean(
+          (member.authUid && assignedUid === member.authUid) || assignedUid === member.id
+        );
       }
-      const cleanName = (member.name || '').trim().toLowerCase();
-      if (c.assignedCounsellorName && cleanName) {
-        const cName = c.assignedCounsellorName.trim().toLowerCase();
-        if (cName === cleanName) return true;
-        const firstPart = cleanName.split(' ')[0];
-        if (firstPart.length > 2 && cName.includes(firstPart)) return true;
-      }
-      return false;
+      const assignedId = (c.assignedCounsellorId || '').trim();
+      if (!assignedId) return false;
+      return assignedId === member.id || Boolean(member.authUid && assignedId === member.authUid);
     };
 
     const assigned = this.clients.filter(matchesThisCounsellor);
@@ -2997,23 +4588,23 @@ class DataService {
     );
   }
 
-  public getCounsellorNotifications(counsellorId?: string, counsellorName?: string): NotificationLog[] {
+  public getCounsellorNotifications(counsellorId?: string, _counsellorName?: string): NotificationLog[] {
     const user = authService.getCurrentUser();
     const targetId = counsellorId || user?.id;
-    const targetName = counsellorName || user?.name;
     const userEmail = (user?.email || '').toLowerCase().trim();
 
     const staffMember = this.staff.find(
-      (s) => (targetId && (s.authUid === targetId || s.id === targetId)) || (userEmail && s.email?.toLowerCase() === userEmail)
+      (s) => targetId && (s.authUid === targetId || s.id === targetId)
     );
     const staffId = staffMember?.id;
 
     return this.notifications.filter((n) => {
-      // Must match specifically this counsellor's ID or email - never leak notifications to other counsellors
+      // Match strictly by verified UID, verified staffId, or exact recipient email — never by display name
+      const nAuthUid = (n.counsellorAuthUid || '').trim();
+      if (nAuthUid && targetId && nAuthUid === targetId) return true;
       if (targetId && (n.counsellorId === targetId || n.recipientUserId === targetId || n.recipientTarget === targetId)) return true;
       if (staffId && (n.counsellorId === staffId || n.recipientUserId === staffId || n.recipientTarget === staffId)) return true;
       if (userEmail && n.recipient && n.recipient.toLowerCase() === userEmail) return true;
-      if (targetName && n.counsellorName && n.counsellorName.toLowerCase() === targetName.toLowerCase()) return true;
       return false;
     });
   }
@@ -3159,10 +4750,9 @@ class DataService {
         };
       }
 
-      // 2. Dispatch request to Vercel Serverless Function
-      const baseUrl = typeof window !== 'undefined' ? window.location.origin : '';
-      const primaryApiUrl = `${baseUrl}/api/notifications/send-counsellor-email`;
-      console.log(`[Email Dispatch] Sending POST request to primary endpoint: ${primaryApiUrl}`);
+      // 2. Dispatch request to authoritative backend API
+      const primaryApiUrl = resolveApiUrl('/api/notifications/send-counsellor-email');
+      console.log(`[Email Dispatch] Sending POST request to primary endpoint: ${describeApiTarget('/api/notifications/send-counsellor-email')}`);
 
       let response: Response;
       try {
@@ -3187,7 +4777,7 @@ class DataService {
 
       // 3. If primary route returns 404 (e.g. Vercel flat routing fallback), attempt root alias route
       if (response.status === 404) {
-        const fallbackApiUrl = `${baseUrl}/api/send-counsellor-email`;
+        const fallbackApiUrl = resolveApiUrl('/api/send-counsellor-email');
         console.warn(`[Email Dispatch] ${primaryApiUrl} returned 404. Attempting fallback route: ${fallbackApiUrl}`);
         try {
           const fallbackRes = await fetch(fallbackApiUrl, {
@@ -3284,8 +4874,7 @@ class DataService {
       }
 
       const idToken = await fbUser.getIdToken();
-      const baseUrl = typeof window !== 'undefined' ? window.location.origin : '';
-      const primaryApiUrl = `${baseUrl}/api/notifications/send-counsellor-email`;
+      const primaryApiUrl = resolveApiUrl('/api/notifications/send-counsellor-email');
 
       const requestBody = {
         actionType: 'assessment',
@@ -3308,7 +4897,7 @@ class DataService {
       });
 
       if (response.status === 404) {
-        const fallbackApiUrl = `${baseUrl}/api/send-counsellor-email`;
+        const fallbackApiUrl = resolveApiUrl('/api/send-counsellor-email');
         response = await fetch(fallbackApiUrl, {
           method: 'POST',
           headers: {
@@ -3400,9 +4989,8 @@ class DataService {
       };
     }
 
-    const baseUrl = typeof window !== 'undefined' ? window.location.origin : '';
-    const primaryApiUrl = `${baseUrl}/api/notifications/send-counsellor-email`;
-    console.log(`[Email Diagnostic] Testing primary endpoint: ${primaryApiUrl}`);
+    const primaryApiUrl = resolveApiUrl('/api/notifications/send-counsellor-email');
+    console.log(`[Email Diagnostic] Testing primary endpoint: ${describeApiTarget('/api/notifications/send-counsellor-email')}`);
 
     const payload = {
       isTest: true,
@@ -3423,7 +5011,7 @@ class DataService {
       console.log(`[Email Diagnostic] Primary endpoint status: ${response.status} ${response.statusText}`);
 
       if (response.status === 404) {
-        const fallbackApiUrl = `${baseUrl}/api/send-counsellor-email`;
+        const fallbackApiUrl = resolveApiUrl('/api/send-counsellor-email');
         console.warn(`[Email Diagnostic] 404 received. Testing fallback endpoint: ${fallbackApiUrl}`);
         const fallbackRes = await fetch(fallbackApiUrl, {
           method: 'POST',
@@ -3614,30 +5202,41 @@ class DataService {
     this.notify();
   }
 
-  // --- Assessment Submissions with Role Enforcement ---
+  // --- Assessment Submissions with Role Enforcement (stable sorted cache per version/user) ---
   public getSubmissions(): AssessmentSubmission[] {
     const user = authService.getCurrentUser();
     if (!user) return [];
 
-    if (user.role === 'Super Admin' || user.role === 'Analyst' || user.role === 'Analyst / Viewer' || user.role === 'Staff') {
-      return [...this.submissions].sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+    const userKey = `${user.id}:${user.role}:${user.clientId || ''}`;
+    if (
+      this.submissionsViewCache &&
+      this.submissionsViewCache.version === this.readCacheVersion &&
+      this.submissionsViewCache.userKey === userKey
+    ) {
+      return this.submissionsViewCache.data;
     }
 
-    if (user.role === 'Counsellor') {
+    let result: AssessmentSubmission[] = [];
+    if (user.role === 'Super Admin' || user.role === 'Analyst' || user.role === 'Analyst / Viewer' || user.role === 'Staff') {
+      result = [...this.submissions].sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+    } else if (user.role === 'Counsellor') {
       const myClients = this.getClients();
       const myClientIds = new Set(myClients.map((c) => c.id));
-      return this.submissions
+      result = this.submissions
         .filter((s) => myClientIds.has(s.clientId))
         .sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
-    }
-
-    if (user.role === 'Client' && user.clientId) {
-      return this.submissions
+    } else if (user.role === 'Client' && user.clientId) {
+      result = this.submissions
         .filter((s) => s.clientId === user.clientId)
         .sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
     }
 
-    return [];
+    this.submissionsViewCache = {
+      version: this.readCacheVersion,
+      userKey,
+      data: result,
+    };
+    return result;
   }
 
   public getSubmissionsByClientId(clientId: string): AssessmentSubmission[] {
@@ -3682,13 +5281,22 @@ class DataService {
     const form = this.forms.find((f) => f.id === data.formId || f.code === data.formId);
     if (!form) throw new Error('Form not found');
 
-    // Duplicate submission guard (Scenario 8: Prevent duplicate submission or link reuse)
+    const submissionLockKey = `${client.id}:${form.id}`;
+    if (this.inFlightSubmissions.has(submissionLockKey)) {
+      throw new Error(`Submission for ${form.name} is already in progress. Please wait.`);
+    }
+
+    // Duplicate submission guard (Prevent duplicate submission or link reuse)
     const existingSubmission = this.submissions.find(
       (s) => s.clientId === client.id && s.formId === form.id
     );
     if (existingSubmission && client.nextAssessmentId && client.nextAssessmentId !== form.id) {
       throw new Error(`This assessment (${form.name}) has already been completed. Your next scheduled stage is ${client.nextAssessmentName || 'in progress'}.`);
     }
+
+    this.inFlightSubmissions.add(submissionLockKey);
+    perfMonitor.start('submitAssessment');
+    try {
 
     // Calculate score
     let calculatedScore: number | undefined = data.totalScore;
@@ -3912,35 +5520,22 @@ class DataService {
         console.warn('[Firestore] updateDoc on client failed, attempting setDoc with merge:', clientErr?.message || clientErr);
         try {
           await setDoc(doc(db, 'clients', client.id), cleanForFirestore(clientUpdateData), { merge: true });
-        } catch (setErr) {
-          console.error('[Firestore] Failed to update client document in Firestore:', setErr);
+        } catch (setErr: any) {
+          monitoringService.handleFirestoreError(setErr, OperationType.WRITE, `clients/${client.id}`, false);
+          throw new Error(
+            `Assessment response was saved, but failed to update client stage in Firestore (${setErr?.message || setErr}). Please refresh and retry.`
+          );
         }
       }
     }
 
-    // Update in-memory collections and storage
+    // Update in-memory collections
     this.submissions.unshift(submission);
 
     const cIdx = this.clients.findIndex((c) => c.id === client.id);
     if (cIdx >= 0) {
       this.clients[cIdx] = { ...client };
-    }
-
-    // Dispatch to shared backend for multi-phone / cross-device sync
-    try {
-      fetch('/api/submissions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(submission),
-      }).catch((e) => console.warn('[Backend] Submit assessment sync error:', e));
-
-      fetch(`/api/clients/${client.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(clientUpdateData),
-      }).catch((e) => console.warn('[Backend] Client update sync error:', e));
-    } catch (e) {
-      console.warn('[Backend] Sync fetch error:', e);
+      this.invalidateClientsCache();
     }
 
     this.logAudit(
@@ -3950,9 +5545,13 @@ class DataService {
       `Client ${client.firstName} ${client.lastName} submitted "${form.name}". Total score: ${calculatedScore ?? 'N/A'}`
     );
 
-    this.saveToStorage();
     this.notify();
     return { submission, nextStageName: nextStage?.stageName, delayDays };
+    } finally {
+      this.inFlightSubmissions.delete(submissionLockKey);
+      const dur = perfMonitor.end('submitAssessment', { formId: form.id });
+      monitoringService.recordSlowOperation('dataService.submitAssessment', dur);
+    }
   }
 
   // --- Case Notes with Role Enforcement ---
@@ -4010,8 +5609,9 @@ class DataService {
     if (db && isFirebaseConfigured) {
       try {
         await setDoc(doc(db, 'caseNotes', note.id), cleanForFirestore(note));
-      } catch (err) {
-        console.warn('[DataService] Firestore caseNote write notice:', err);
+      } catch (err: any) {
+        monitoringService.handleFirestoreError(err, OperationType.WRITE, `caseNotes/${note.id}`, false);
+        throw new Error(`Could not save case note to Cloud Firestore: ${err?.message || err}`);
       }
     }
 
@@ -4022,14 +5622,28 @@ class DataService {
     return note;
   }
 
-  // --- Staff Directory with Role Enforcement ---
+  // --- Staff Directory with Role Enforcement (stable cached reference per version/user) ---
   public getStaff(): StaffUser[] {
     const user = authService.getCurrentUser();
     if (!user || user.role === 'Client') {
       // Unauthenticated or Client cannot view internal staff list
       return [];
     }
-    return [...this.staff];
+    const userKey = `${user.id}:${user.role}`;
+    if (
+      this.staffViewCache &&
+      this.staffViewCache.version === this.readCacheVersion &&
+      this.staffViewCache.userKey === userKey
+    ) {
+      return this.staffViewCache.data;
+    }
+    const snapshot = [...this.staff];
+    this.staffViewCache = {
+      version: this.readCacheVersion,
+      userKey,
+      data: snapshot,
+    };
+    return snapshot;
   }
 
   /**
@@ -4043,31 +5657,21 @@ class DataService {
   } | null {
     if (!client) return null;
     const counsellorId = client.assignedCounsellorId;
+    const counsellorAuthUid = client.assignedCounsellorAuthUid;
     const counsellorName = client.assignedCounsellorName;
 
-    // First try to find from staff pool
-    let counsellorStaff = this.staff.find(
-      (s) => (counsellorId && s.id === counsellorId) ||
-             (counsellorName && s.name.toLowerCase() === counsellorName.toLowerCase()) ||
-             (counsellorName && s.name.toLowerCase().includes(counsellorName.toLowerCase()))
-    );
-
-    // Fallback to real counsellors catalog
-    const realCounsellors = [
-      { id: 'counsellor-benjamin', name: 'Benjamin', phone: '+234 809 111 2233', whatsappNumber: '+234 809 111 2233' },
-      { id: 'counsellor-micheal', name: 'Micheal Akinniku', phone: '+234 812 333 4455', whatsappNumber: '+234 812 333 4455' },
-      { id: 'counsellor-celia', name: 'Celia Badmus', phone: '+234 818 555 6677', whatsappNumber: '+234 818 555 6677' },
-    ];
-
-    if (!counsellorStaff && counsellorName) {
-      counsellorStaff = realCounsellors.find(
-        (rc) => rc.name.toLowerCase() === counsellorName.toLowerCase() ||
-                rc.name.toLowerCase().includes(counsellorName.toLowerCase()) ||
-                counsellorName.toLowerCase().includes(rc.name.toLowerCase())
-      ) as any;
+    if (!counsellorId && !counsellorAuthUid && !counsellorName) {
+      return null;
     }
 
-    const name = counsellorStaff?.name || counsellorName || client.assignedCounsellorName || 'Assigned Clinical Team';
+    const counsellorStaff = this.staff.find(
+      (s) =>
+        (counsellorId && (s.id === counsellorId || s.authUid === counsellorId)) ||
+        (counsellorAuthUid && (s.authUid === counsellorAuthUid || s.id === counsellorAuthUid)) ||
+        (counsellorName && s.name.toLowerCase() === counsellorName.toLowerCase())
+    );
+
+    const name = counsellorStaff?.name || counsellorName || 'Assigned Clinical Team';
     const phone = client.assignedCounsellorPhone || counsellorStaff?.phone;
     const whatsappNumber = client.assignedCounsellorWhatsApp || counsellorStaff?.whatsappNumber || counsellorStaff?.phone;
 
@@ -4085,18 +5689,27 @@ class DataService {
     }
 
     // 1. Authoritative Cloud Firestore writes: Await before updating local state
+    const cleanUserCountry = String(user.country || '').replace(/\s+/g, ' ').trim();
+    const validUserCountry =
+      cleanUserCountry && cleanUserCountry.toLowerCase() !== 'other' ? cleanUserCountry : undefined;
+    const normalizedUser: StaffUser = {
+      ...user,
+      ...(validUserCountry ? { country: validUserCountry } : {}),
+    };
+
     if (db && isFirebaseConfigured) {
-      const docId = user.authUid || user.id;
+      const docId = normalizedUser.authUid || normalizedUser.id;
       try {
         await setDoc(
           doc(db, 'users', docId),
           {
             id: docId,
-            name: user.name,
-            email: user.email.toLowerCase(),
-            phone: user.phone || '',
-            role: user.role,
-            active: user.active !== false,
+            name: normalizedUser.name,
+            email: normalizedUser.email.toLowerCase(),
+            phone: normalizedUser.phone || '',
+            ...(validUserCountry ? { country: validUserCountry } : {}),
+            role: normalizedUser.role,
+            active: normalizedUser.active !== false,
             authUid: docId,
             updatedAt: serverTimestamp(),
           },
@@ -4104,9 +5717,9 @@ class DataService {
         );
 
         await setDoc(
-          doc(db, 'staff', user.id),
+          doc(db, 'staff', normalizedUser.id),
           {
-            ...user,
+            ...normalizedUser,
             authUid: docId,
             updatedAt: serverTimestamp(),
           },
@@ -4118,29 +5731,45 @@ class DataService {
       }
     }
 
-    // 2. Reconcile UI and local state only after Firestore acknowledges write
-    const existingIdx = this.staff.findIndex((s) => s.id === user.id);
+    const existingIdx = this.staff.findIndex((s) => s.id === normalizedUser.id);
     if (existingIdx >= 0) {
-      this.staff[existingIdx] = { ...this.staff[existingIdx], ...user };
+      this.staff[existingIdx] = { ...this.staff[existingIdx], ...normalizedUser };
     } else {
-      this.staff.push(user);
+      this.staff.push(normalizedUser);
     }
-    this.saveToStorage();
-    this.logAudit('STAFF_UPDATE', 'Staff', user.id, `Saved staff user ${user.name} (${user.role})`);
+    this.logAudit('STAFF_UPDATE', 'Staff', normalizedUser.id, `Saved staff user ${normalizedUser.name} (${normalizedUser.role})`);
     this.notify();
+    return normalizedUser;
+  }
 
-    try {
-      fetch('/api/staff', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(user),
-      }).catch((e) => console.warn('[dataService] Backend staff sync error:', e));
-    } catch (e) {
-      console.warn('[dataService] Fetch staff error:', e);
+  /**
+   * Safely records or updates a client's country from an intake form submission
+   * without overwriting an existing valid country with a blank or "Other" value.
+   */
+  public async syncClientCountryFromIntake(clientId: string, rawCountry: string): Promise<void> {
+    const cleanCountry = String(rawCountry || '').replace(/\s+/g, ' ').trim();
+    if (!cleanCountry || cleanCountry.toLowerCase() === 'other' || cleanCountry.toLowerCase() === 'not specified') {
+      return;
     }
-
-    this.notify();
-    return user;
+    const existing = this.clients.find((c) => c.id === clientId);
+    if (existing && (existing.country || '').trim() === cleanCountry) {
+      return;
+    }
+    if (db && isFirebaseConfigured) {
+      try {
+        await updateDoc(doc(db, 'clients', clientId), {
+          country: cleanCountry,
+          lastActivityDate: new Date().toISOString(),
+        });
+      } catch (e) {
+        console.warn('[DataService] Could not sync client country from intake:', e);
+      }
+    }
+    if (existing) {
+      existing.country = cleanCountry;
+      this.invalidateClientsCache();
+      this.notify();
+    }
   }
 
   /**
@@ -4247,7 +5876,7 @@ class DataService {
           console.warn('[DataService] Non-blocking audit log notice:', auditErr);
         }
 
-        console.log(`[Firestore] users/${uid}.email successfully synchronized to ${cleanEmail}`);
+        console.log(`[Firestore] users/${uid}.email successfully synchronized.`);
       } catch (err: any) {
         console.error('[DataService] Error synchronizing email in Firestore:', err);
         return { success: false, error: err?.message || 'Firestore write error' };
@@ -4467,8 +6096,13 @@ class DataService {
         (typeof c.totalAssessmentsCompleted === 'number' && c.totalAssessmentsCompleted >= 6)
     ).length;
 
-    // 5b. Completed assessments filed across cohort
-    const completedAssessments = submissionPool.length;
+    // 5b. Completed assessments filed across cohort (uses exact submissions once loaded; falls back to client counters while lazy-loading)
+    const completedAssessments = this.submissionsLoaded
+      ? submissionPool.length
+      : clientPool.reduce(
+          (sum, c) => sum + (typeof c.totalAssessmentsCompleted === 'number' ? c.totalAssessmentsCompleted : 0),
+          0
+        );
 
     // 6. High Priority: calculated ONLY from the CURRENT ACTIVE CLIENT COHORT
     const clientsRequiringFollowup = activeClientsCohort.filter(
@@ -4485,6 +6119,7 @@ class DataService {
       completedAssessments,
       clientsRequiringFollowup,
       activeInPathwayCount,
+      submissionsLoaded: this.submissionsLoaded,
     };
   }
 }
@@ -4698,41 +6333,45 @@ export function isClientOverdue(client: Client, now: Date = new Date()): boolean
   return dueTimestamp < now.getTime();
 }
 
+const clientSearchIndexCache = new WeakMap<Client, { blob: string; digits: string }>();
+
+function getClientSearchEntry(client: Client): { blob: string; digits: string } {
+  const cached = clientSearchIndexCache.get(client);
+  if (cached) return cached;
+
+  const firstName = client.firstName || '';
+  const lastName = client.lastName || '';
+  const preferredName = client.preferredName || '';
+  const fullName = client.fullName || `${firstName} ${lastName}`;
+  const rawPhone = (client.phone || '').toLowerCase();
+  const entry = {
+    blob: `${(client.id || '').toLowerCase()}|${firstName.toLowerCase()} ${lastName.toLowerCase()} ${preferredName.toLowerCase()} ${fullName.toLowerCase()}|${(client.email || '').toLowerCase()}|${rawPhone}|${(client.location || '').toLowerCase()} ${(client.state || '').toLowerCase()} ${(client.country || '').toLowerCase()} ${(client.address || '').toLowerCase()}|${(client.assignedCounsellorName || '').toLowerCase()} ${(client.assignedCounsellorId || '').toLowerCase()}`,
+    digits: rawPhone.replace(/[^0-9]/g, ''),
+  };
+  clientSearchIndexCache.set(client, entry);
+  return entry;
+}
+
 /**
  * Safe, crash-proof search utility for matching a client by query string.
  * Supports: exact/partial Client ID, name, email, phone number, location, state, country, counsellor.
- * Safely handles missing, null, or undefined fields without throwing TypeError: Cannot read properties of undefined.
+ * Uses WeakMap precomputed lowercase index for O(N) single-pass filtering at 1000+ client scale.
  */
 export function matchClientSearch(client: Client, queryText: string): boolean {
   if (!client) return false;
   if (!queryText || !queryText.trim()) return true;
 
   const q = queryText.toLowerCase().trim();
-  const id = (client.id || '').toLowerCase();
-  const firstName = client.firstName || '';
-  const lastName = client.lastName || '';
-  const preferredName = client.preferredName || '';
-  const fullName = client.fullName || `${firstName} ${lastName}`;
-  const combinedName = `${firstName} ${lastName} ${preferredName} ${fullName}`.toLowerCase();
-  const email = (client.email || '').toLowerCase();
+  const entry = getClientSearchEntry(client);
+  if (entry.blob.includes(q)) return true;
 
-  const rawPhone = (client.phone || '').toLowerCase();
-  const isPhoneQuery = /^[\d\s+\-().]+$/.test(q);
-  const qDigits = q.replace(/[^0-9]/g, '');
-  const phoneDigits = rawPhone.replace(/[^0-9]/g, '');
-  const phoneMatch = rawPhone.includes(q) || (isPhoneQuery && qDigits.length >= 3 && phoneDigits.includes(qDigits));
-
-  const location = `${client.location || ''} ${client.state || ''} ${client.country || ''} ${client.address || ''}`.toLowerCase();
-  const counsellor = `${client.assignedCounsellorName || ''} ${client.assignedCounsellorId || ''}`.toLowerCase();
-
-  return (
-    id.includes(q) ||
-    combinedName.includes(q) ||
-    email.includes(q) ||
-    phoneMatch ||
-    location.includes(q) ||
-    counsellor.includes(q)
-  );
+  if (/^[\d\s+\-().]+$/.test(q)) {
+    const qDigits = q.replace(/[^0-9]/g, '');
+    if (qDigits.length >= 3 && entry.digits.includes(qDigits)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export const dataService = new DataService();

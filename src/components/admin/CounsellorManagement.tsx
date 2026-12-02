@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Users,
   UserCheck,
@@ -21,9 +21,13 @@ import {
   AlertTriangle,
   Trash2,
   ShieldAlert,
+  Globe,
 } from 'lucide-react';
 import { dataService } from '../../services/dataService';
 import { authService } from '../../services/authService';
+import { normalizeCountryInput, validateCountrySelection } from '../../data/countries';
+import { CountrySelect } from '../common/CountrySelect';
+import { BulkAssignModal } from './BulkAssignModal';
 import { StaffUser, Client } from '../../types';
 
 interface CounsellorManagementProps {
@@ -40,12 +44,15 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [showAddModal, setShowAddModal] = useState(false);
   const [viewingCounsellor, setViewingCounsellor] = useState<StaffUser | null>(null);
+  const [showBulkAssignModal, setShowBulkAssignModal] = useState(false);
   const [feedbackMessage, setFeedbackMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // New counsellor form state
   const [newCounsellorName, setNewCounsellorName] = useState('');
   const [newCounsellorEmail, setNewCounsellorEmail] = useState('');
   const [newCounsellorPhone, setNewCounsellorPhone] = useState('');
+  const [newCounsellorCountry, setNewCounsellorCountry] = useState('');
+  const [isNewCounsellorOtherCountry, setIsNewCounsellorOtherCountry] = useState(false);
   const [newCounsellorPassword, setNewCounsellorPassword] = useState('');
 
   // Duplicate resolution state for Super Admins
@@ -84,21 +91,27 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
     authDeleted?: boolean;
   } | null>(null);
 
+  const [, setSyncTick] = useState(0);
+  useEffect(() => {
+    return dataService.subscribe(() => setSyncTick((t) => t + 1));
+  }, []);
+
+  const isClientsLoaded = dataService.isClientsLoaded() || dataService.isAuthoritativeLoaded();
+  const isStaffLoaded = dataService.isStaffLoaded() || dataService.isAuthoritativeLoaded();
+  const syncStatus = dataService.getSyncStatus();
+  const syncError = dataService.getSyncError();
+
   const staff = dataService.getStaff();
   const allClients = dataService.getClients();
 
   const matchesCounsellor = (cl: Client, c: StaffUser) => {
-    if (cl.assignedCounsellorId && (cl.assignedCounsellorId === c.id || (c.authUid && cl.assignedCounsellorId === c.authUid))) {
-      return true;
+    const assignedUid = (cl.assignedCounsellorAuthUid || '').trim();
+    if (assignedUid) {
+      return Boolean((c.authUid && assignedUid === c.authUid) || assignedUid === c.id);
     }
-    const cleanName = (c.name || '').trim().toLowerCase();
-    if (cl.assignedCounsellorName && cleanName) {
-      const cName = cl.assignedCounsellorName.trim().toLowerCase();
-      if (cName === cleanName) return true;
-      const firstPart = cleanName.split(' ')[0];
-      if (firstPart.length > 2 && cName.includes(firstPart)) return true;
-    }
-    return false;
+    const assignedId = (cl.assignedCounsellorId || '').trim();
+    if (!assignedId) return false;
+    return assignedId === c.id || Boolean(c.authUid && assignedId === c.authUid);
   };
 
   // Filter staff to role = 'Counsellor' and compute live active clients
@@ -122,6 +135,10 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
 
   const activeCount = counsellors.filter((c) => c.status === 'Active').length;
   const inactiveCount = counsellors.filter((c) => c.status === 'Inactive').length;
+  const unassignedClientsCount = useMemo(
+    () => allClients.filter((cl) => !cl.assignedCounsellorId).length,
+    [allClients]
+  );
 
   const filteredCounsellors = useMemo(() => {
     return counsellors.filter((c) => {
@@ -145,7 +162,7 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
     if (res.success) {
       setFeedbackMessage({
         type: 'success',
-        text: `Counsellor ${counsellor.name} has been deactivated. They will no longer appear in new client assignment dropdowns.`,
+        text: `Counsellor ${counsellor.name} has been deactivated. They are now excluded from automatic round-robin intake and assignment dropdowns.`,
       });
     } else {
       setFeedbackMessage({ type: 'error', text: res.error || 'Failed to update counsellor status.' });
@@ -158,7 +175,7 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
     if (res.success) {
       setFeedbackMessage({
         type: 'success',
-        text: `Counsellor ${counsellor.name} has been reactivated. They are now available in the assignment dropdown.`,
+        text: `Counsellor ${counsellor.name} has been reactivated. They are now included in automatic round-robin intake rotation and assignment dropdowns.`,
       });
     } else {
       setFeedbackMessage({ type: 'error', text: res.error || 'Failed to reactivate counsellor.' });
@@ -224,6 +241,17 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
       return;
     }
 
+    const countryError = validateCountrySelection({
+      country: newCounsellorCountry,
+      isOtherSelected: isNewCounsellorOtherCountry,
+      required: false,
+    });
+    if (countryError) {
+      setFeedbackMessage({ type: 'error', text: countryError });
+      return;
+    }
+    const cleanCountry = normalizeCountryInput(newCounsellorCountry);
+
     const rawPhone = newCounsellorPhone.trim() || '+234 800 000 0000';
     const newStaff: StaffUser = {
       id: `counsellor-${Date.now()}`,
@@ -231,6 +259,7 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
       email: newCounsellorEmail.trim().toLowerCase(),
       phone: rawPhone,
       whatsappNumber: rawPhone,
+      ...(cleanCountry ? { country: cleanCountry } : {}),
       role: 'Counsellor',
       assignedClientsCount: 0,
       active: true,
@@ -254,6 +283,9 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
     setNewCounsellorName('');
     setNewCounsellorEmail('');
     setNewCounsellorPhone('');
+    setNewCounsellorCountry('');
+    setIsNewCounsellorOtherCountry(false);
+    setNewCounsellorPassword('');
     setFeedbackMessage({
       type: 'success',
       text: `Counsellor ${newStaff.name} created successfully with Firebase Authentication & Firestore records.`,
@@ -417,8 +449,37 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
     }
   };
 
+  if ((!isClientsLoaded || !isStaffLoaded) && syncStatus !== 'error') {
+    return (
+      <div className="bg-white rounded-2xl p-6 border border-gray-200 shadow-sm flex items-center justify-center py-24">
+        <div className="text-center space-y-3">
+          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-red-600 mx-auto"></div>
+          <p className="text-sm font-bold text-gray-800">Loading Counsellor Roster &amp; Authoritative Caseloads...</p>
+          <p className="text-xs text-gray-400">Verifying staff profiles and assigned clients from Cloud Firestore</p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
+      {syncStatus === 'error' && (
+        <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-red-900 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+            <span>
+              <strong>Sync Warning:</strong> {syncError || 'Failed to refresh authoritative caseloads from Firestore.'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => dataService.retrySync()}
+            className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold shrink-0 cursor-pointer"
+          >
+            Retry Sync
+          </button>
+        </div>
+      )}
       {/* Feedback Banner */}
       {feedbackMessage && (
         <div
@@ -461,7 +522,24 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {currentUser.role === 'Super Admin' && (
+            <button
+              type="button"
+              onClick={() => setShowBulkAssignModal(true)}
+              id="btn-bulk-assign-counsellors"
+              className={`flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-xl shadow-sm transition-all cursor-pointer border ${
+                unassignedClientsCount > 0
+                  ? 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300'
+                  : 'bg-white hover:bg-gray-50 text-gray-800 border-gray-200'
+              }`}
+            >
+              <Users className="w-4 h-4 text-red-600" />
+              <span>
+                Auto-Assign Unassigned{unassignedClientsCount > 0 ? ` (${unassignedClientsCount})` : ''}
+              </span>
+            </button>
+          )}
           <button
             onClick={() => setShowAddModal(true)}
             id="btn-add-counsellor"
@@ -688,6 +766,12 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
                               </div>
                             );
                           })()}
+                          {c.country && (
+                            <div className="flex items-center gap-1.5 text-gray-500 text-[11px]">
+                              <Globe className="w-3.5 h-3.5 text-gray-400" />
+                              <span>{c.country}</span>
+                            </div>
+                          )}
                         </div>
                       </td>
 
@@ -794,6 +878,7 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
                 </h2>
                 <p className="text-xs text-gray-500">
                   {viewingCounsellor.email} | {viewingCounsellor.phone || 'No phone'}
+                  {viewingCounsellor.country ? ` | ${viewingCounsellor.country}` : ''}
                 </p>
               </div>
               <button
@@ -853,8 +938,8 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
 
       {/* Add Counsellor Modal */}
       {showAddModal && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full border border-gray-200 shadow-xl p-6 space-y-4">
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-md w-full border border-gray-200 shadow-xl p-6 space-y-4 my-8">
             <div className="flex items-center justify-between pb-3 border-b border-gray-100">
               <h2 className="text-lg font-black text-gray-900">Add New Counsellor</h2>
               <button
@@ -906,6 +991,19 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
                   className="w-full px-3 py-2 text-xs rounded-xl border border-gray-300 text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-red-500"
                 />
               </div>
+
+              <CountrySelect
+                id="add-counsellor-country"
+                label="Country"
+                allowClear
+                placeholder="Select country..."
+                value={newCounsellorCountry}
+                onOtherModeChange={setIsNewCounsellorOtherCountry}
+                onChange={(val, meta) => {
+                  setIsNewCounsellorOtherCountry(Boolean(meta?.isOtherSelected));
+                  setNewCounsellorCountry(val);
+                }}
+              />
 
               <div>
                 <label className="block text-xs font-bold text-gray-700 mb-1">
@@ -1668,6 +1766,11 @@ export const CounsellorManagement: React.FC<CounsellorManagementProps> = ({
           </div>
         </div>
       )}
+      <BulkAssignModal
+        isOpen={showBulkAssignModal}
+        onClose={() => setShowBulkAssignModal(false)}
+        unassignedEstimate={unassignedClientsCount}
+      />
     </div>
   );
 };

@@ -1,4 +1,3 @@
-import * as XLSX from 'xlsx';
 import { initializeApp, getApps } from 'firebase/app';
 import {
   getAuth,
@@ -751,6 +750,7 @@ export class MigrationService {
     fileBuffer: ArrayBuffer,
     fileName: string
   ): Promise<{ records: ParsedClientRecord[]; summary: PreviewSummary }> {
+    const XLSX = await import('xlsx');
     const workbook = XLSX.read(fileBuffer, { type: 'array' });
     const firstSheetName = workbook.SheetNames[0];
     if (!firstSheetName) {

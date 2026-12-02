@@ -22,9 +22,12 @@ import {
   isClientUpcomingDue,
   isClientOverdue,
 } from '../../services/dataService';
+import { matchesCounsellorIdentity } from '../../utils/roundRobinSelector';
 import { NotificationService } from '../../services/notificationService';
 import { Client, StaffUser } from '../../types';
 import { NIGERIAN_STATES } from '../../data/demoData';
+import { getClientDisplayCountry } from '../../data/countries';
+import { BulkAssignModal } from './BulkAssignModal';
 
 interface AdminDashboardProps {
   currentUser: StaffUser;
@@ -47,6 +50,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [selectedGender, setSelectedGender] = useState<string>('all');
   const [selectedRiskLevel, setSelectedRiskLevel] = useState<string>('all');
   const [scanResult, setScanResult] = useState<string | null>(null);
+  const [showBulkAssignModal, setShowBulkAssignModal] = useState(false);
 
   // Live real-time subscription for Firestore client records
   const [, setTick] = useState(0);
@@ -57,7 +61,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return () => unsub();
   }, []);
 
-  const isLoaded = dataService.isAuthoritativeLoaded();
+  const isLoaded = dataService.isClientsLoaded() || dataService.isAuthoritativeLoaded();
+  const syncStatus = dataService.getSyncStatus();
+  const syncError = dataService.getSyncError();
   const rawClients = dataService.getClients();
   const staff = dataService.getStaff();
 
@@ -65,15 +71,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const availableCountries = useMemo(() => {
     const set = new Set<string>();
     rawClients.forEach((c) => {
-      if (c.country && c.country !== 'Not specified') {
-        set.add(c.country);
+      const displayCountry = getClientDisplayCountry(c);
+      if (displayCountry && displayCountry !== 'Not specified') {
+        set.add(displayCountry);
       }
     });
-    // Ensure standard baseline options exist
-    set.add('Nigeria');
-    set.add('Ghana');
-    set.add('Other African Countries');
-    return Array.from(set).sort();
+    if (set.size === 0) {
+      set.add('Nigeria');
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [rawClients]);
 
   // Dynamically extract available states for the selected country
@@ -82,7 +88,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const countryClients = selectedCountry === 'all'
       ? rawClients
       : rawClients.filter((c) => {
-          const cCountry = c.country || (NIGERIAN_STATES.includes(c.state) ? 'Nigeria' : 'Not specified');
+          const cCountry = getClientDisplayCountry(c);
           return cCountry.toLowerCase() === selectedCountry.toLowerCase();
         });
 
@@ -103,17 +109,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
   }, [rawClients, selectedCountry]);
 
+  const unassignedClientsCount = useMemo(() => {
+    return rawClients.filter((c) => !c.assignedCounsellorId).length;
+  }, [rawClients]);
+
   // Filter clients based on user controls using strict AND logic
   const filteredClients = useMemo(() => {
+    const selectedStaff =
+      selectedCounsellor !== 'all' && selectedCounsellor !== 'unassigned'
+        ? staff.find((s) => s.id === selectedCounsellor || (s.authUid && s.authUid === selectedCounsellor))
+        : null;
+
     return rawClients.filter((c) => {
       // Counsellor role limitation: counsellors see assigned clients only
-      if (currentUser.role === 'Counsellor' && c.assignedCounsellorId !== currentUser.id) {
+      if (currentUser.role === 'Counsellor' && !matchesCounsellorIdentity(c, currentUser)) {
         return false;
       }
 
       // 1. Country filter (AND logic)
       if (selectedCountry !== 'all') {
-        const cCountry = c.country || (NIGERIAN_STATES.includes(c.state) ? 'Nigeria' : 'Not specified');
+        const cCountry = getClientDisplayCountry(c);
         if (cCountry.toLowerCase() !== selectedCountry.toLowerCase()) {
           return false;
         }
@@ -141,8 +156,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
 
       // 4. Counsellor filter (AND logic)
-      if (selectedCounsellor !== 'all' && c.assignedCounsellorId !== selectedCounsellor) {
-        return false;
+      if (selectedCounsellor === 'unassigned') {
+        if (c.assignedCounsellorId) return false;
+      } else if (selectedCounsellor !== 'all') {
+        const matchesSelected = selectedStaff
+          ? matchesCounsellorIdentity(c, selectedStaff)
+          : c.assignedCounsellorId === selectedCounsellor ||
+            c.assignedCounsellorAuthUid === selectedCounsellor;
+        if (!matchesSelected) {
+          return false;
+        }
       }
 
       // 5. Gender filter (AND logic)
@@ -175,6 +198,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
   }, [
     rawClients,
+    staff,
     currentUser,
     selectedCountry,
     selectedState,
@@ -258,7 +282,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setTimeout(() => setScanResult(null), 5000);
   };
 
-  if (!isLoaded) {
+  if (!isLoaded && syncStatus !== 'error') {
     return (
       <div className="space-y-6">
         <div className="bg-white rounded-2xl p-6 border border-gray-200 shadow-sm flex items-center justify-center py-24">
@@ -274,6 +298,53 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   return (
     <div className="space-y-6">
+      {syncStatus === 'error' && (
+        <div className="p-4 bg-red-50 border border-red-200 text-red-900 rounded-2xl text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+            <span>
+              <strong>Firestore Sync Issue:</strong> {syncError || 'Could not retrieve the latest authoritative data.'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => dataService.retrySync()}
+            className="px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold shrink-0 cursor-pointer"
+          >
+            Retry Connection
+          </button>
+        </div>
+      )}
+
+      {currentUser?.role === 'Super Admin' && unassignedClientsCount > 0 && (
+        <div className="p-4 bg-amber-50 border border-amber-300 text-amber-950 rounded-2xl text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              <strong>Manual Assignment Required:</strong> {unassignedClientsCount} client{unassignedClientsCount === 1 ? '' : 's'} currently have no active counsellor assigned.
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!isReadOnly && (
+              <button
+                type="button"
+                id="bulk-assign-unassigned-btn"
+                onClick={() => setShowBulkAssignModal(true)}
+                className="px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer shadow-xs"
+              >
+                Auto-Assign All Unassigned
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onNavigateTab('clients', 'unassigned')}
+              className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
+            >
+              Review Unassigned Clients
+            </button>
+          </div>
+        </div>
+      )}
       {/* Top Banner & Quick Controls */}
       <div className="bg-white rounded-2xl p-5 sm:p-6 border border-gray-200 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
@@ -419,6 +490,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               className="w-full p-2 rounded-lg border border-gray-200 bg-gray-50 font-medium focus:bg-white focus:outline-none focus:ring-1 focus:ring-red-500 cursor-pointer"
             >
               <option value="all">All Staff</option>
+              <option value="unassigned">Unassigned ({unassignedClientsCount})</option>
               {staff.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
@@ -817,7 +889,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </span>
                       </div>
                       <p className="text-xs text-gray-500">
-                        {client.location}, {client.state} • Stage: {client.currentStageName}
+                        {client.location ? `${client.location}, ` : ''}{client.state}
+                        {(() => {
+                          const cCountry = getClientDisplayCountry(client);
+                          return cCountry !== 'Not specified' ? ` (${cCountry})` : '';
+                        })()} • Stage: {client.currentStageName}
                       </p>
                     </div>
                   </div>
@@ -834,6 +910,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
       </div>
+      <BulkAssignModal
+        isOpen={showBulkAssignModal}
+        onClose={() => setShowBulkAssignModal(false)}
+        unassignedEstimate={unassignedClientsCount}
+      />
     </div>
   );
 };

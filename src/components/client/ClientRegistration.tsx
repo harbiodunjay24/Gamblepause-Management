@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ShieldCheck,
   HeartHandshake,
@@ -17,6 +17,8 @@ import {
   LogOut,
 } from 'lucide-react';
 import { NIGERIAN_STATES } from '../../data/demoData';
+import { normalizeCountryInput, validateCountrySelection } from '../../data/countries';
+import { CountrySelect } from '../common/CountrySelect';
 import { dataService } from '../../services/dataService';
 import { authService, AuthUser } from '../../services/authService';
 import { auth } from '../../lib/firebase';
@@ -55,6 +57,7 @@ export const ClientRegistration: React.FC<ClientRegistrationProps> = ({
     gender: 'Male' as 'Male' | 'Female' | 'Prefer not to say' | 'Other',
     phone: '',
     email: '',
+    country: 'Nigeria',
     state: 'Lagos',
     location: '',
     occupation: '',
@@ -65,9 +68,13 @@ export const ClientRegistration: React.FC<ClientRegistrationProps> = ({
     emergencyPhone: '',
     consentGiven: false,
   });
+  const [isOtherCountry, setIsOtherCountry] = useState(false);
 
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const registrationRequestIdRef = useRef<string>(
+    `reg-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`
+  );
 
   const populateFromFullNameAndEmail = (fullName: string, email: string) => {
     const parts = fullName.trim().split(/\s+/).filter(Boolean);
@@ -223,8 +230,14 @@ export const ClientRegistration: React.FC<ClientRegistrationProps> = ({
     if (!effectiveEmail || !effectiveEmail.includes('@')) {
       newErrors.email = 'Valid authenticated email address required.';
     }
-    if (!formData.state) newErrors.state = 'Please select your state.';
-    if (!formData.location.trim()) newErrors.location = 'Please provide your city area or LGA.';
+    const countryError = validateCountrySelection({
+      country: formData.country,
+      isOtherSelected: isOtherCountry,
+      required: true,
+    });
+    if (countryError) newErrors.country = countryError;
+    if (!formData.state.trim()) newErrors.state = formData.country === 'Nigeria' ? 'Please select your state.' : 'Please enter your state, province, or region.';
+    if (!formData.location.trim()) newErrors.location = 'Please provide your city area or neighborhood.';
     if (!formData.occupation.trim()) newErrors.occupation = 'Please enter your current occupation or study.';
     if (!formData.consentGiven) {
       newErrors.consentGiven = 'Your consent is required to participate in GamblePause.';
@@ -272,7 +285,8 @@ export const ClientRegistration: React.FC<ClientRegistrationProps> = ({
         gender: formData.gender,
         phone: formData.phone.trim(),
         email: authenticatedEmail, // Authenticated Firebase email is the single source of truth
-        state: formData.state,
+        country: normalizeCountryInput(formData.country),
+        state: formData.state.trim(),
         location: formData.location.trim(),
         occupation: formData.occupation.trim(),
         maritalStatus: formData.maritalStatus,
@@ -286,6 +300,7 @@ export const ClientRegistration: React.FC<ClientRegistrationProps> = ({
           : undefined,
         consentGiven: formData.consentGiven,
         authUid: authenticatedUid, // Authenticated Firebase UID is the single source of truth
+        registrationRequestId: registrationRequestIdRef.current,
       });
 
       onRegistrationComplete(newClient, startImmediate);
@@ -582,7 +597,11 @@ export const ClientRegistration: React.FC<ClientRegistrationProps> = ({
               </div>
               <div className="p-3 bg-white rounded-xl border border-gray-200">
                 <span className="text-[10px] uppercase font-bold text-gray-400 block">Assigned Counsellor</span>
-                <span className="font-semibold text-gray-900">{existingClientRecord.assignedCounsellorName || 'GamblePause Clinical Team'}</span>
+                <span className="font-semibold text-gray-900">
+                  {existingClientRecord.assignedCounsellorId && existingClientRecord.assignedCounsellorName
+                    ? existingClientRecord.assignedCounsellorName
+                    : 'Awaiting Counsellor Assignment'}
+                </span>
               </div>
             </div>
           </div>
@@ -763,17 +782,19 @@ export const ClientRegistration: React.FC<ClientRegistrationProps> = ({
               Phone / WhatsApp Number <span className="text-red-500">*</span>
             </label>
             <div className="relative">
-              <span className="absolute inset-y-0 left-0 flex items-center pl-3 text-xs text-gray-500 font-medium">
-                🇳🇬 +234
-              </span>
+              {formData.country === 'Nigeria' && (
+                <span className="absolute inset-y-0 left-0 flex items-center pl-3 text-xs text-gray-500 font-medium">
+                  🇳🇬 +234
+                </span>
+              )}
               <input
                 type="tel"
                 required
                 id="biodata-phone"
-                placeholder="803 123 4567"
+                placeholder={formData.country === 'Nigeria' ? '803 123 4567' : '+44 7700 900123'}
                 value={formData.phone}
                 onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
-                className={`w-full pl-20 pr-3.5 py-2.5 rounded-xl border text-sm transition-all focus:outline-none focus:ring-2 focus:ring-red-500 ${
+                className={`w-full ${formData.country === 'Nigeria' ? 'pl-20' : 'pl-3.5'} pr-3.5 py-2.5 rounded-xl border text-sm transition-all focus:outline-none focus:ring-2 focus:ring-red-500 ${
                   errors.phone ? 'border-red-500 bg-red-50/30' : 'border-gray-200 bg-gray-50/50 focus:bg-white'
                 }`}
               />
@@ -812,42 +833,94 @@ export const ClientRegistration: React.FC<ClientRegistrationProps> = ({
           </div>
         </div>
 
-        {/* Nigerian State & LGA / Location */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-semibold text-gray-800 mb-1.5">
-              State (Nigeria) <span className="text-red-500">*</span>
-            </label>
-            <select
-              value={formData.state}
-              id="biodata-state"
-              onChange={(e) => setFormData({ ...formData, state: e.target.value })}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 bg-gray-50/50 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-red-500"
-            >
-              {NIGERIAN_STATES.map((st) => (
-                <option key={st} value={st}>
-                  {st}
-                </option>
-              ))}
-            </select>
-          </div>
+        {/* Country, State & City / LGA */}
+        <div className="space-y-4">
+          <CountrySelect
+            id="biodata-country"
+            label="Country"
+            required
+            value={formData.country}
+            error={errors.country}
+            onOtherModeChange={setIsOtherCountry}
+            onChange={(nextCountry, meta) => {
+              const otherMode = Boolean(meta?.isOtherSelected);
+              setIsOtherCountry(otherMode);
+              setErrors((prev) => {
+                const updated = { ...prev };
+                delete updated.country;
+                return updated;
+              });
+              setFormData((prev) => {
+                let nextState = prev.state;
+                if (nextCountry === 'Nigeria') {
+                  if (!nextState || !NIGERIAN_STATES.includes(nextState)) {
+                    nextState = 'Lagos';
+                  }
+                } else if (prev.country === 'Nigeria' && NIGERIAN_STATES.includes(prev.state)) {
+                  nextState = '';
+                }
+                return {
+                  ...prev,
+                  country: nextCountry,
+                  state: nextState,
+                };
+              });
+            }}
+          />
 
-          <div>
-            <label className="block text-xs font-semibold text-gray-800 mb-1.5">
-              City / LGA / Neighborhood <span className="text-red-500">*</span>
-            </label>
-            <input
-              type="text"
-              required
-              id="biodata-location"
-              placeholder="e.g. Ikeja, Yaba, Garki, Bodija"
-              value={formData.location}
-              onChange={(e) => setFormData({ ...formData, location: e.target.value })}
-              className={`w-full px-3.5 py-2.5 rounded-xl border text-sm transition-all focus:outline-none focus:ring-2 focus:ring-red-500 ${
-                errors.location ? 'border-red-500 bg-red-50/30' : 'border-gray-200 bg-gray-50/50 focus:bg-white'
-              }`}
-            />
-            {errors.location && <p className="text-[11px] text-red-600 mt-1">{errors.location}</p>}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-gray-800 mb-1.5">
+                {formData.country === 'Nigeria' && !isOtherCountry ? 'State (Nigeria)' : 'State / Province / Region'}{' '}
+                <span className="text-red-500">*</span>
+              </label>
+              {formData.country === 'Nigeria' && !isOtherCountry ? (
+                <select
+                  value={formData.state}
+                  id="biodata-state"
+                  onChange={(e) => setFormData({ ...formData, state: e.target.value })}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 bg-gray-50/50 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-red-500"
+                >
+                  {NIGERIAN_STATES.map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  required
+                  id="biodata-state"
+                  placeholder="e.g. Greater Accra, Ontario, England"
+                  value={formData.state}
+                  onChange={(e) => setFormData({ ...formData, state: e.target.value })}
+                  className={`w-full px-3.5 py-2.5 rounded-xl border text-sm transition-all focus:outline-none focus:ring-2 focus:ring-red-500 ${
+                    errors.state ? 'border-red-500 bg-red-50/30' : 'border-gray-200 bg-gray-50/50 focus:bg-white'
+                  }`}
+                />
+              )}
+              {errors.state && <p className="text-[11px] text-red-600 mt-1">{errors.state}</p>}
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-gray-800 mb-1.5">
+                {formData.country === 'Nigeria' && !isOtherCountry ? 'City / LGA / Neighborhood' : 'City / Town'}{' '}
+                <span className="text-red-500">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                id="biodata-location"
+                placeholder={formData.country === 'Nigeria' && !isOtherCountry ? 'e.g. Ikeja, Yaba, Garki, Bodija' : 'e.g. Accra, London, Toronto'}
+                value={formData.location}
+                onChange={(e) => setFormData({ ...formData, location: e.target.value })}
+                className={`w-full px-3.5 py-2.5 rounded-xl border text-sm transition-all focus:outline-none focus:ring-2 focus:ring-red-500 ${
+                  errors.location ? 'border-red-500 bg-red-50/30' : 'border-gray-200 bg-gray-50/50 focus:bg-white'
+                }`}
+              />
+              {errors.location && <p className="text-[11px] text-red-600 mt-1">{errors.location}</p>}
+            </div>
           </div>
         </div>
 

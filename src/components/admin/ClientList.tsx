@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useDeferredValue } from 'react';
 import {
   Search,
   Filter,
@@ -24,7 +24,10 @@ import {
   isClientOverdue,
   isClientActiveInPathway,
 } from '../../services/dataService';
+import { matchesCounsellorIdentity } from '../../utils/roundRobinSelector';
 import { NIGERIAN_STATES } from '../../data/demoData';
+import { getClientDisplayCountry } from '../../data/countries';
+import { BulkAssignModal } from './BulkAssignModal';
 
 interface ClientListProps {
   currentUser: StaffUser;
@@ -42,17 +45,32 @@ export const ClientList: React.FC<ClientListProps> = ({
   isReadOnly = false,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<string>(initialFilter || 'all');
-  const [counsellorFilter, setCounsellorFilter] = useState<string>('all');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const [statusFilter, setStatusFilter] = useState<string>(
+    initialFilter === 'unassigned' ? 'all' : initialFilter || 'all'
+  );
+  const [counsellorFilter, setCounsellorFilter] = useState<string>(
+    initialFilter === 'unassigned' ? 'unassigned' : 'all'
+  );
   const [countryFilter, setCountryFilter] = useState<string>('all');
   const [stateFilter, setStateFilter] = useState<string>('all');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [showBulkAssignModal, setShowBulkAssignModal] = useState(false);
+  const PAGE_SIZE = 50;
 
   useEffect(() => {
-    if (initialFilter) {
+    if (initialFilter === 'unassigned') {
+      setCounsellorFilter('unassigned');
+      setStatusFilter('all');
+    } else if (initialFilter) {
       setStatusFilter(initialFilter);
     }
   }, [initialFilter]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchQuery, statusFilter, counsellorFilter, countryFilter, stateFilter]);
 
   // Subscribe to dataService updates (e.g. real-time Firestore sync across devices)
   const [, setTick] = useState(0);
@@ -63,22 +81,25 @@ export const ClientList: React.FC<ClientListProps> = ({
     return () => unsub();
   }, []);
 
-  const isLoaded = dataService.isAuthoritativeLoaded();
+  const isLoaded = dataService.isClientsLoaded() || dataService.isAuthoritativeLoaded();
+  const syncStatus = dataService.getSyncStatus();
+  const syncError = dataService.getSyncError();
   const clients = dataService.getClients();
   const staff = dataService.getStaff();
 
-  // Extract available countries
+  // Extract available countries dynamically from records (never hiding custom countries)
   const availableCountries = useMemo(() => {
     const set = new Set<string>();
     clients.forEach((c) => {
-      if (c.country && c.country !== 'Not specified') {
-        set.add(c.country);
+      const displayCountry = getClientDisplayCountry(c);
+      if (displayCountry && displayCountry !== 'Not specified') {
+        set.add(displayCountry);
       }
     });
-    set.add('Nigeria');
-    set.add('Ghana');
-    set.add('Other African Countries');
-    return Array.from(set).sort();
+    if (set.size === 0) {
+      set.add('Nigeria');
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [clients]);
 
   // Extract available states for chosen country
@@ -87,7 +108,7 @@ export const ClientList: React.FC<ClientListProps> = ({
     const countryClients = countryFilter === 'all'
       ? clients
       : clients.filter((c) => {
-          const cCountry = c.country || (NIGERIAN_STATES.includes(c.state) ? 'Nigeria' : 'Not specified');
+          const cCountry = getClientDisplayCountry(c);
           return cCountry.toLowerCase() === countryFilter.toLowerCase();
         });
 
@@ -111,11 +132,17 @@ export const ClientList: React.FC<ClientListProps> = ({
   const upcomingCount = useMemo(() => clients.filter((c) => isClientUpcomingDue(c)).length, [clients]);
   const overdueCount = useMemo(() => clients.filter((c) => isClientOverdue(c)).length, [clients]);
   const activeCount = useMemo(() => clients.filter((c) => c.status === 'Active').length, [clients]);
+  const unassignedCount = useMemo(() => clients.filter((c) => !c.assignedCounsellorId).length, [clients]);
 
   const filteredClients = useMemo(() => {
+    const selectedCounsellorStaff =
+      counsellorFilter !== 'all' && counsellorFilter !== 'unassigned'
+        ? staff.find((s) => s.id === counsellorFilter || (s.authUid && s.authUid === counsellorFilter))
+        : null;
+
     return clients.filter((c) => {
       // Crash-proof search matching: ID, name, email, phone, location, country, counsellor
-      if (searchQuery.trim() && !matchClientSearch(c, searchQuery)) {
+      if (deferredSearchQuery.trim() && !matchClientSearch(c, deferredSearchQuery)) {
         return false;
       }
 
@@ -133,12 +160,20 @@ export const ClientList: React.FC<ClientListProps> = ({
       }
 
       // Filter by counsellor (AND logic)
-      if (counsellorFilter !== 'all' && c.assignedCounsellorId !== counsellorFilter) return false;
+      if (counsellorFilter === 'unassigned') {
+        if (c.assignedCounsellorId) return false;
+      } else if (counsellorFilter !== 'all') {
+        const matchesSelected = selectedCounsellorStaff
+          ? matchesCounsellorIdentity(c, selectedCounsellorStaff)
+          : c.assignedCounsellorId === counsellorFilter ||
+            c.assignedCounsellorAuthUid === counsellorFilter;
+        if (!matchesSelected) return false;
+      }
 
       // Filter by country (AND logic)
       if (countryFilter !== 'all') {
-        const cCountry = c.country || (NIGERIAN_STATES.includes(c.state) ? 'Nigeria' : 'Not specified');
-        if ((cCountry || '').toLowerCase() !== countryFilter.toLowerCase()) return false;
+        const cCountry = getClientDisplayCountry(c);
+        if (cCountry.toLowerCase() !== countryFilter.toLowerCase()) return false;
       }
 
       // Filter by state (AND logic)
@@ -149,9 +184,16 @@ export const ClientList: React.FC<ClientListProps> = ({
 
       return true;
     });
-  }, [clients, searchQuery, statusFilter, counsellorFilter, countryFilter, stateFilter]);
+  }, [clients, staff, deferredSearchQuery, statusFilter, counsellorFilter, countryFilter, stateFilter]);
 
-  if (!isLoaded) {
+  const totalPages = Math.max(1, Math.ceil(filteredClients.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedClients = useMemo(() => {
+    const start = (safePage - 1) * PAGE_SIZE;
+    return filteredClients.slice(start, start + PAGE_SIZE);
+  }, [filteredClients, safePage]);
+
+  if (!isLoaded && syncStatus !== 'error') {
     return (
       <div className="space-y-6">
         <div className="bg-white rounded-2xl p-6 border border-gray-200 shadow-sm flex items-center justify-center py-24">
@@ -190,20 +232,6 @@ export const ClientList: React.FC<ClientListProps> = ({
     }
   };
 
-  if (!isLoaded) {
-    return (
-      <div className="space-y-6">
-        <div className="bg-white rounded-2xl p-6 border border-gray-200 shadow-sm flex items-center justify-center py-24">
-          <div className="text-center space-y-3">
-            <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-red-600 mx-auto"></div>
-            <p className="text-sm font-semibold text-gray-700">Loading authoritative client records...</p>
-            <p className="text-xs text-gray-400">Connecting to Cloud Firestore...</p>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6">
       {/* Top action header */}
@@ -228,6 +256,54 @@ export const ClientList: React.FC<ClientListProps> = ({
           </button>
         )}
       </div>
+
+      {syncStatus === 'error' && (
+        <div className="bg-red-50 border border-red-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-red-900">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+            <span>
+              <strong>Sync Issue:</strong> {syncError || 'Could not retrieve latest client registry from Cloud Firestore.'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => dataService.retrySync()}
+            className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold shrink-0 cursor-pointer"
+          >
+            Retry Sync
+          </button>
+        </div>
+      )}
+
+      {currentUser?.role === 'Super Admin' && unassignedCount > 0 && (
+        <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              <strong>Manual Assignment Required:</strong> {unassignedCount} client{unassignedCount === 1 ? '' : 's'} currently have no assigned active counsellor.
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!isReadOnly && (
+              <button
+                type="button"
+                id="client-list-bulk-assign-btn"
+                onClick={() => setShowBulkAssignModal(true)}
+                className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer shadow-xs"
+              >
+                Auto-Assign All Unassigned
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setCounsellorFilter(counsellorFilter === 'unassigned' ? 'all' : 'unassigned')}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
+            >
+              {counsellorFilter === 'unassigned' ? 'Show All Clients' : `View Unassigned (${unassignedCount})`}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Search & Filter Controls */}
       <div className="bg-white rounded-2xl p-4 sm:p-5 border border-gray-200 shadow-sm space-y-3">
@@ -318,6 +394,7 @@ export const ClientList: React.FC<ClientListProps> = ({
             className="px-3 py-1.5 rounded-lg border border-gray-200 bg-gray-50 font-medium focus:outline-none focus:ring-1 focus:ring-red-500"
           >
             <option value="all">All Counsellors</option>
+            <option value="unassigned">Unassigned ({unassignedCount})</option>
             {staff.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.name} ({s.role})
@@ -421,7 +498,7 @@ export const ClientList: React.FC<ClientListProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {filteredClients.map((client) => {
+                {paginatedClients.map((client) => {
                   const isDue = client.status === 'Assessment Due' || (Boolean(client.nextAssessmentDueDate) && new Date(client.nextAssessmentDueDate!).toDateString() === new Date().toDateString());
                   const isOverdue = isClientOverdue(client);
                   const isUpcoming = isClientUpcomingDue(client);
@@ -460,11 +537,21 @@ export const ClientList: React.FC<ClientListProps> = ({
                       <td className="py-4 px-4">
                         <div className="font-semibold text-gray-800 flex items-center gap-1.5 flex-wrap">
                           <span>{client.state}</span>
-                          {client.country && client.country !== 'Nigeria' && (
-                            <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300">
-                              {client.country}
-                            </span>
-                          )}
+                          {(() => {
+                            const displayCountry = getClientDisplayCountry(client);
+                            if (displayCountry === 'Not specified') return null;
+                            return (
+                              <span
+                                className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                                  displayCountry === 'Nigeria'
+                                    ? 'bg-gray-100 text-gray-700 border-gray-200'
+                                    : 'bg-amber-100 text-amber-900 border-amber-300'
+                                }`}
+                              >
+                                {displayCountry}
+                              </span>
+                            );
+                          })()}
                         </div>
                         <div className="text-[11px] text-gray-500 truncate max-w-[150px]" title={client.location || client.address}>
                           {client.location || client.address || '—'}
@@ -533,14 +620,21 @@ export const ClientList: React.FC<ClientListProps> = ({
                       <td className="py-4 px-4">
                         <div className="font-medium text-gray-900 flex items-center gap-1.5">
                           <span>
-                            {client.assignedCounsellorName || (
+                            {client.assignedCounsellorId && client.assignedCounsellorName ? (
+                              client.assignedCounsellorName
+                            ) : client.assignmentStatus === 'unassigned_no_active_counsellor' ||
+                              client.assignmentStatus === 'pending_super_admin_assignment' ? (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                                Unassigned — Manual Required
+                              </span>
+                            ) : (
                               <span className="text-gray-400 italic">Unassigned</span>
                             )}
                           </span>
                           {(() => {
                             if (!client.assignedCounsellorId) return null;
-                            const counsellor = staff.find((s) => s.id === client.assignedCounsellorId);
-                            const rawPhone = counsellor?.whatsappNumber || counsellor?.phone;
+                            const counsellor = staff.find((s) => matchesCounsellorIdentity(client, s));
+                            const rawPhone = counsellor?.whatsappNumber || counsellor?.phone || client.assignedCounsellorWhatsApp || client.assignedCounsellorPhone;
                             if (!rawPhone) return null;
                             const digits = rawPhone.replace(/\D/g, '');
                             const normalized = digits.startsWith('0') && digits.length === 11
@@ -550,12 +644,12 @@ export const ClientList: React.FC<ClientListProps> = ({
                               : '234' + digits;
                             return (
                               <a
-                                href={`https://wa.me/${normalized}?text=${encodeURIComponent(`Hello ${counsellor?.name || 'Counsellor'},\n\nRegarding client: ${client.firstName} ${client.lastName} (${client.id})\nStage: ${client.currentStageName}\nStatus: ${client.status}`)}`}
+                                href={`https://wa.me/${normalized}?text=${encodeURIComponent(`Hello ${counsellor?.name || client.assignedCounsellorName || 'Counsellor'},\n\nRegarding client: ${client.firstName} ${client.lastName} (${client.id})\nStage: ${client.currentStageName}\nStatus: ${client.status}`)}`}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 onClick={(e) => e.stopPropagation()}
                                 className="p-1 rounded text-emerald-600 hover:text-emerald-800 hover:bg-emerald-50 transition-colors"
-                                title={`WhatsApp ${counsellor?.name} regarding this client`}
+                                title={`WhatsApp ${counsellor?.name || client.assignedCounsellorName || 'Counsellor'} regarding this client`}
                               >
                                 <MessageSquare className="w-3.5 h-3.5" />
                               </a>
@@ -595,7 +689,43 @@ export const ClientList: React.FC<ClientListProps> = ({
             </table>
           </div>
         )}
+
+        {filteredClients.length > PAGE_SIZE && (
+          <div className="p-4 border-t border-gray-100 bg-gray-50/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-gray-600">
+            <span>
+              Showing <strong className="text-gray-900">{(safePage - 1) * PAGE_SIZE + 1}</strong>–
+              <strong className="text-gray-900">{Math.min(safePage * PAGE_SIZE, filteredClients.length)}</strong> of{' '}
+              <strong className="text-gray-900">{filteredClients.length}</strong> clients
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                className="px-3 py-1.5 rounded-lg border border-gray-200 bg-white hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed font-bold cursor-pointer"
+              >
+                Previous
+              </button>
+              <span className="font-bold text-gray-800 px-2">
+                Page {safePage} of {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                className="px-3 py-1.5 rounded-lg border border-gray-200 bg-white hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed font-bold cursor-pointer"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
+      <BulkAssignModal
+        isOpen={showBulkAssignModal}
+        onClose={() => setShowBulkAssignModal(false)}
+        unassignedEstimate={unassignedCount}
+      />
     </div>
   );
 };

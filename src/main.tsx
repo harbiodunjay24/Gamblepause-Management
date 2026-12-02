@@ -4,6 +4,9 @@ import App from './App.tsx';
 import './index.css';
 import {registerSW} from 'virtual:pwa-register';
 import {ErrorBoundary} from './components/common/ErrorBoundary';
+import {monitoringService} from './services/monitoringService';
+
+monitoringService.installGlobalErrorHandlers();
 
 // Register service worker with auto-update for offline and low-connectivity readiness in production
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {

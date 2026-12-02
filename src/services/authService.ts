@@ -1,6 +1,7 @@
 import { StaffUser, UserRole } from '../types';
 import { SUPER_ADMIN_NAME, SUPER_ADMIN_EMAIL } from '../data/gamblepauseMaterials';
 import { auth, db, firebaseConfig, isFirebaseConfigured } from '../lib/firebase';
+import { resolveApiUrl } from '../lib/apiClient';
 import { initializeApp, getApps } from 'firebase/app';
 import {
   signInWithEmailAndPassword,
@@ -27,6 +28,8 @@ import {
   getDocs,
   onSnapshot as onFirestoreSnapshot,
 } from 'firebase/firestore';
+import { perfMonitor } from '../utils/perfMonitor';
+import { monitoringService } from './monitoringService';
 
 export interface AuthUser {
   id: string;
@@ -38,37 +41,41 @@ export interface AuthUser {
   username?: string;
 }
 
+export type ProfileResolutionStatus = 'idle' | 'loading' | 'resolved' | 'error';
+
 const STORAGE_KEYS = {
   AUTH_SESSION: 'gamblepause_auth_session',
   PASSWORDS: 'gamblepause_credential_hashes',
   CLIENT_ACCOUNTS: 'gamblepause_client_accounts',
 };
 
-// Simple cryptographic SHA-256 hashing using Web Crypto API
-async function hashPassword(password: string, salt: string = 'gp_salt_2026'): Promise<string> {
-  const enc = new TextEncoder();
-  const data = enc.encode(password + salt);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
-}
+const SUPER_ADMIN_BOOTSTRAP_EMAILS = [
+  'ayodejiharbiodun24@gmail.com',
+  'ladipo.abiose@gamblepause.org',
+  'stevobenjo@gmail.com',
+];
 
-interface StoredCredential {
-  usernameOrEmail: string;
-  hash: string;
-  userId: string;
-  role: AuthUser['role'];
-  name: string;
-  clientId?: string;
-  active?: boolean;
+function withAuthTimeout<T>(promise: Promise<T>, ms: number = 6000): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error('Auth lookup timeout')), ms)),
+  ]);
 }
 
 class AuthService {
   private currentUser: AuthUser | null = null;
-  private credentials: Record<string, StoredCredential> = {};
   private listeners: Set<(user: AuthUser | null) => void> = new Set();
   private initialized: boolean = false;
+  private authReady: boolean = false;
+  private profileStatus: ProfileResolutionStatus = 'idle';
+  private profileError: string | null = null;
+  private authResolutionSeq: number = 0;
   private sessionUnsubscribe: (() => void) | null = null;
+  private watchdogUid: string | null = null;
+  private inFlightResolveByUid: Map<
+    string,
+    Promise<{ user: AuthUser | null; isDeactivated: boolean; profileError?: string }>
+  > = new Map();
 
   private saveSession(user: AuthUser | null) {
     if (typeof window !== 'undefined' && typeof sessionStorage !== 'undefined') {
@@ -92,18 +99,357 @@ class AuthService {
     this.init();
   }
 
+  public isAuthReady(): boolean {
+    return this.authReady;
+  }
+
+  public getProfileStatus(): ProfileResolutionStatus {
+    return this.profileStatus;
+  }
+
+  public getProfileError(): string | null {
+    return this.profileError;
+  }
+
+  public async retryProfileResolution(): Promise<{ success: boolean; error?: string }> {
+    const fbUser = auth.currentUser;
+    if (!fbUser) {
+      this.profileStatus = 'idle';
+      this.profileError = null;
+      this.notify();
+      return { success: false, error: 'No active Firebase Authentication session.' };
+    }
+
+    this.profileStatus = 'loading';
+    this.profileError = null;
+    this.notify();
+
+    const seq = ++this.authResolutionSeq;
+    const result = await this.resolveUserFromFirestore(fbUser);
+    if (seq !== this.authResolutionSeq) {
+      return { success: false, error: 'Profile verification superseded.' };
+    }
+
+    if (result.isDeactivated) {
+      await signOut(auth).catch(() => {});
+      this.clearWatchdog();
+      this.currentUser = null;
+      this.profileStatus = 'idle';
+      this.profileError = null;
+      this.clearSession();
+      this.notify();
+      return { success: false, error: 'Account deactivated.' };
+    }
+
+    if (result.profileError || !result.user) {
+      this.profileStatus = 'error';
+      this.profileError = result.profileError || 'Unable to verify profile from Cloud Firestore.';
+      this.notify();
+      return { success: false, error: this.profileError };
+    }
+
+    this.currentUser = result.user;
+    this.profileStatus = 'resolved';
+    this.profileError = null;
+    this.saveSession(result.user);
+    this.attachSessionWatchdog(fbUser.uid);
+    this.notify();
+    return { success: true };
+  }
+
+  public async waitForAuthReady(timeoutMs: number = 5000): Promise<void> {
+    if (this.authReady) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        unsub();
+        resolve();
+      }, timeoutMs);
+      const unsub = this.subscribe(() => {
+        if (this.authReady) {
+          clearTimeout(timer);
+          unsub();
+          resolve();
+        }
+      });
+    });
+  }
+
+  private clearWatchdog() {
+    if (this.sessionUnsubscribe) {
+      this.sessionUnsubscribe();
+      this.sessionUnsubscribe = null;
+    }
+    this.watchdogUid = null;
+  }
+
+  private attachSessionWatchdog(uid: string) {
+    if (!db || !uid) return;
+    if (this.watchdogUid === uid && this.sessionUnsubscribe) return;
+    this.clearWatchdog();
+    this.watchdogUid = uid;
+    this.sessionUnsubscribe = onFirestoreSnapshot(
+      doc(db, 'users', uid),
+      async (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          if (data.active === false || data.status === 'Deactivated' || data.status === 'Removed') {
+            console.warn('[authService] Account deactivated in real-time. Immediately terminating session.');
+            this.authResolutionSeq++;
+            await signOut(auth).catch(() => {});
+            this.clearWatchdog();
+            this.currentUser = null;
+            this.clearSession();
+            this.notify();
+            if (typeof window !== 'undefined' && !window.location.pathname.includes('/login')) {
+              window.location.href = '/admin/login?deactivated=1';
+            }
+          }
+        }
+      },
+      (err) => {
+        console.warn('[authService] Session watchdog snapshot notice:', err?.message || err);
+      }
+    );
+  }
+
+  private async resolveUserFromFirestore(fbUser: {
+    uid: string;
+    email?: string | null;
+    displayName?: string | null;
+  }): Promise<{ user: AuthUser | null; isDeactivated: boolean; profileError?: string }> {
+    const existingPromise = this.inFlightResolveByUid.get(fbUser.uid);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const promise = (async (): Promise<{ user: AuthUser | null; isDeactivated: boolean; profileError?: string }> => {
+      perfMonitor.start('profileResolution');
+      const cleanEmail = (fbUser.email || '').toLowerCase().trim();
+      const isBootstrapSuperAdmin = SUPER_ADMIN_BOOTSTRAP_EMAILS.includes(cleanEmail);
+
+      // Retain currently authenticated role while resolving Firestore to prevent premature demotion
+      let role: AuthUser['role'] | undefined =
+        this.currentUser?.id === fbUser.uid ? this.currentUser.role : undefined;
+      let isConfirmedSuperAdmin = isBootstrapSuperAdmin || role === 'Super Admin';
+      if (isBootstrapSuperAdmin) {
+        role = 'Super Admin';
+      }
+
+      let clientId: string | undefined =
+        this.currentUser?.id === fbUser.uid ? this.currentUser.clientId : undefined;
+      let displayName =
+        (this.currentUser?.id === fbUser.uid ? this.currentUser?.name : undefined) ||
+        fbUser.displayName ||
+        cleanEmail.split('@')[0] ||
+        'User';
+      let isDeactivated = false;
+      let lookupSucceeded = false;
+
+      if (db && isFirebaseConfigured) {
+        const executeProfileLookup = async () => {
+          const userDocPromise = getDoc(doc(db, 'users', fbUser.uid));
+          const staffQueryPromise = cleanEmail
+            ? getDocs(query(collection(db, 'staff'), where('email', '==', cleanEmail)))
+            : Promise.resolve(null);
+
+          return withAuthTimeout(Promise.allSettled([userDocPromise, staffQueryPromise]), 6000);
+        };
+
+        let uResult: PromiseSettledResult<any> | null = null;
+        let sResult: PromiseSettledResult<any> | null = null;
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const results = await executeProfileLookup();
+            uResult = results[0];
+            sResult = results[1];
+            const uOk = uResult.status === 'fulfilled';
+            const sOk = !cleanEmail || sResult.status === 'fulfilled';
+            if (uOk || sOk) {
+              lookupSucceeded = true;
+              break;
+            }
+          } catch (attemptErr: any) {
+            monitoringService.recordEvent(
+              'auth',
+              'warn',
+              'PROFILE_LOOKUP_RETRY',
+              attemptErr?.message || 'Profile lookup timed out',
+              { path: `users/${fbUser.uid}` }
+            );
+          }
+
+          if (attempt === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 500));
+          }
+        }
+
+        try {
+          let uData: Record<string, any> | null = null;
+          if (uResult && uResult.status === 'fulfilled' && uResult.value.exists()) {
+            const docData = uResult.value.data() as Record<string, any> | undefined;
+            if (docData) {
+              uData = docData;
+              if (docData.name) displayName = docData.name;
+              if (docData.role) {
+                if (docData.role === 'Super Admin' || isBootstrapSuperAdmin) {
+                  isConfirmedSuperAdmin = true;
+                  role = 'Super Admin';
+                } else {
+                  role = docData.role;
+                }
+              }
+              if (docData.active === false || docData.status === 'Deactivated' || docData.status === 'Removed') {
+                isDeactivated = true;
+              }
+            }
+          } else if (uResult && uResult.status === 'fulfilled' && isBootstrapSuperAdmin) {
+            displayName =
+              cleanEmail === 'ayodejiharbiodun24@gmail.com'
+                ? 'Abiodun Ayodeji'
+                : cleanEmail === 'stevobenjo@gmail.com'
+                ? 'Steven Benjamin'
+                : 'Ladipo Abiose';
+            setDoc(
+              doc(db, 'users', fbUser.uid),
+              {
+                id: fbUser.uid,
+                name: displayName,
+                email: cleanEmail,
+                role: 'Super Admin',
+                active: true,
+                status: 'Active',
+                authUid: fbUser.uid,
+                createdAt: serverTimestamp(),
+              },
+              { merge: true }
+            ).catch(() => {});
+          }
+
+          if (!isDeactivated && sResult && sResult.status === 'fulfilled' && sResult.value && !sResult.value.empty) {
+            const sData = sResult.value.docs[0].data();
+            if (sData.name && (!uData || !uData.name)) {
+              displayName = sData.name;
+            }
+            if (sData.active === false || sData.status === 'Deactivated' || sData.status === 'Removed') {
+              isDeactivated = true;
+            }
+            // Never allow a stale staff record to downgrade a verified Super Admin
+            if (sData.role && !isConfirmedSuperAdmin) {
+              role = sData.role;
+            }
+          }
+
+          // CRITICAL SAFEGUARD: If Firestore lookup failed transiently AND no role was cached for this UID,
+          // NEVER silently demote a staff member / counsellor / analyst to 'Client'. Surface a recoverable error.
+          if (!lookupSucceeded && !isConfirmedSuperAdmin && !role) {
+            const dur = perfMonitor.end('profileResolution', { status: 'error' });
+            monitoringService.recordSlowOperation('auth.profileResolution', dur);
+            monitoringService.recordEvent(
+              'auth',
+              'error',
+              'PROFILE_RESOLUTION_FAILED',
+              'Transient Cloud Firestore profile lookup failed; preserved non-Client safety guard.',
+              { path: `users/${fbUser.uid}`, durationMs: dur }
+            );
+            return {
+              user: null,
+              isDeactivated: false,
+              profileError:
+                'Unable to verify your user profile and permissions from Cloud Firestore right now. Please check your connection and retry.',
+            };
+          }
+
+          if (isConfirmedSuperAdmin) {
+            role = 'Super Admin';
+          } else if (!role && lookupSucceeded) {
+            role = 'Client';
+          }
+
+          // Only query clients collection when the resolved role is confirmed Client
+          if (role === 'Client' && !isDeactivated) {
+            try {
+              const cSnap = await withAuthTimeout(
+                getDocs(query(collection(db, 'clients'), where('authUid', '==', fbUser.uid))),
+                5000
+              );
+              if (!cSnap.empty) {
+                const cDoc = cSnap.docs[0];
+                clientId = cDoc.id;
+                const cData = cDoc.data();
+                if (cData.firstName) {
+                  displayName = `${cData.firstName} ${cData.lastName || ''}`.trim();
+                }
+              }
+            } catch (clientErr) {
+              console.warn('[authService] Client profile lookup notice:', clientErr);
+            }
+          }
+        } catch (e: any) {
+          console.warn('[authService] Authoritative user/role lookup notice:', e);
+          if (!isConfirmedSuperAdmin && !role) {
+            perfMonitor.end('profileResolution', { status: 'error' });
+            return {
+              user: null,
+              isDeactivated: false,
+              profileError: e?.message || 'Unable to verify user profile.',
+            };
+          }
+        }
+      } else {
+        if (isConfirmedSuperAdmin) {
+          role = 'Super Admin';
+        } else if (!role) {
+          role = 'Client';
+        }
+      }
+
+      if (isConfirmedSuperAdmin) {
+        role = 'Super Admin';
+      } else if (!role) {
+        perfMonitor.end('profileResolution', { status: 'error' });
+        return {
+          user: null,
+          isDeactivated: false,
+          profileError: 'Role resolution incomplete. Please retry profile verification.',
+        };
+      }
+
+      const authUser: AuthUser = {
+        id: fbUser.uid,
+        name: displayName,
+        email: fbUser.email || cleanEmail,
+        role,
+        clientId,
+        username: (fbUser.email || cleanEmail).split('@')[0],
+      };
+
+      const dur = perfMonitor.end('profileResolution', { role });
+      monitoringService.recordSlowOperation('auth.profileResolution', dur);
+
+      return { user: authUser, isDeactivated };
+    })();
+
+    this.inFlightResolveByUid.set(fbUser.uid, promise);
+    try {
+      return await promise;
+    } finally {
+      this.inFlightResolveByUid.delete(fbUser.uid);
+    }
+  }
+
   private async init() {
     if (this.initialized) return;
 
-    // Purge any stored staff passwords from localStorage to ensure Firebase Auth is sole source of truth
+    // Purge any legacy client/staff passwords from localStorage to ensure Firebase Auth is sole source of truth
     if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
       try {
         localStorage.removeItem(STORAGE_KEYS.PASSWORDS);
+        localStorage.removeItem(STORAGE_KEYS.CLIENT_ACCOUNTS);
       } catch {
         // Ignore
       }
     }
-    this.credentials = {};
 
     // Load active session from sessionStorage (destroyed on tab close)
     if (typeof window !== 'undefined' && typeof sessionStorage !== 'undefined') {
@@ -120,154 +466,67 @@ class AuthService {
     // Listen for Firebase Auth changes to keep state in sync across tabs and refreshes
     try {
       onAuthStateChanged(auth, async (fbUser) => {
+        const seq = ++this.authResolutionSeq;
         if (fbUser) {
-          const cleanEmail = (fbUser.email || '').toLowerCase().trim();
-          const superAdminBootstrapEmails = [
-            'ayodejiharbiodun24@gmail.com',
-            'ladipo.abiose@gamblepause.org',
-            'stevobenjo@gmail.com',
-          ];
+          this.profileStatus = 'loading';
+          this.profileError = null;
+          this.notify();
 
-          // Retain currently authenticated role while resolving Firestore to prevent premature demotion / session kicks
-          let role: AuthUser['role'] | undefined = this.currentUser?.id === fbUser.uid ? this.currentUser.role : undefined;
-
-          if (superAdminBootstrapEmails.includes(cleanEmail)) {
-            role = 'Super Admin';
+          const { user: authUser, isDeactivated, profileError } = await this.resolveUserFromFirestore(fbUser);
+          if (seq !== this.authResolutionSeq) {
+            return;
           }
 
-          let clientId: string | undefined = this.currentUser?.clientId;
-          let displayName =
-            this.currentUser?.name ||
-            fbUser.displayName ||
-            fbUser.email?.split('@')[0] ||
-            'User';
-          let isDeactivated = false;
-
-          if (db) {
-            try {
-              const uDoc = await getDoc(doc(db, 'users', fbUser.uid));
-              if (uDoc.exists()) {
-                const uData = uDoc.data();
-                if (uData.role) role = uData.role;
-                if (uData.name) displayName = uData.name;
-                if (uData.active === false || uData.status === 'Deactivated') {
-                  isDeactivated = true;
-                }
-              }
-
-              // Also check staff collection authoritatively by authUid or email
-              if (!isDeactivated) {
-                const qStaff = query(collection(db, 'staff'), where('email', '==', cleanEmail));
-                const sSnap = await getDocs(qStaff);
-                if (!sSnap.empty) {
-                  const sData = sSnap.docs[0].data();
-                  if (sData.role) role = sData.role;
-                  if (sData.name && !displayName) displayName = sData.name;
-                  if (sData.active === false || sData.status === 'Deactivated') {
-                    isDeactivated = true;
-                  }
-                }
-              }
-
-              if (!role) {
-                role = 'Client';
-              }
-
-              // Look up client by authUid where client.authUid == fbUser.uid
-              if (role === 'Client') {
-                const q = query(collection(db, 'clients'), where('authUid', '==', fbUser.uid));
-                const cSnap = await getDocs(q);
-                if (!cSnap.empty) {
-                  const cDoc = cSnap.docs[0];
-                  clientId = cDoc.id;
-                  const cData = cDoc.data();
-                  if (cData.firstName) {
-                    displayName = `${cData.firstName} ${cData.lastName || ''}`.trim();
-                  }
-                }
-              }
-            } catch (e) {
-              console.warn('[authService] Authoritative user/role lookup notice:', e);
-            }
-          }
-
-          // DEFENSE-IN-DEPTH: Immediately terminate session if deactivated
           if (isDeactivated) {
             console.warn('[authService] Deactivated account attempted session restore. Signing out immediately.');
-            await signOut(auth);
-            if (this.sessionUnsubscribe) {
-              this.sessionUnsubscribe();
-              this.sessionUnsubscribe = null;
-            }
+            await signOut(auth).catch(() => {});
+            this.clearWatchdog();
             this.currentUser = null;
+            this.profileStatus = 'idle';
+            this.profileError = null;
             this.clearSession();
+            this.authReady = true;
             this.notify();
             return;
           }
 
-          const authUser: AuthUser = {
-            id: fbUser.uid,
-            name: displayName,
-            email: fbUser.email || '',
-            role: role || 'Client',
-            clientId: clientId,
-            username: fbUser.email?.split('@')[0],
-          };
+          if (profileError || !authUser) {
+            // Keep Firebase Auth session intact and let UI show recoverable retry state instead of demoting/logging out
+            this.profileStatus = 'error';
+            this.profileError = profileError || 'Failed to resolve user role from Firestore.';
+            this.authReady = true;
+            this.notify();
+            return;
+          }
 
           this.currentUser = authUser;
+          this.profileStatus = 'resolved';
+          this.profileError = null;
           this.saveSession(authUser);
-
-          // Active session watchdog: detect deactivation in real-time with resilient error handling
-          if (this.sessionUnsubscribe) {
-            this.sessionUnsubscribe();
-            this.sessionUnsubscribe = null;
+          this.attachSessionWatchdog(fbUser.uid);
+          this.authReady = true;
+          this.notify();
+        } else {
+          if (seq !== this.authResolutionSeq) {
+            return;
           }
-          if (db) {
-            this.sessionUnsubscribe = onFirestoreSnapshot(
-              doc(db, 'users', fbUser.uid),
-              async (snap) => {
-                if (snap.exists()) {
-                  const data = snap.data();
-                  if (data.active === false || data.status === 'Deactivated') {
-                    console.warn('[authService] Account deactivated in real-time. Immediately terminating session.');
-                    await signOut(auth);
-                    if (this.sessionUnsubscribe) {
-                      this.sessionUnsubscribe();
-                      this.sessionUnsubscribe = null;
-                    }
-                    this.currentUser = null;
-                    this.clearSession();
-                    this.notify();
-                    if (typeof window !== 'undefined' && !window.location.pathname.includes('/login')) {
-                      window.location.href = '/admin/login?deactivated=1';
-                    }
-                  }
-                }
-              },
-              (err) => {
-                // Non-fatal notice: Prevent uncaught error during token renewals or network reconnection
-                console.warn('[authService] Session watchdog snapshot notice:', err?.message || err);
-              }
-            );
-          }
-
+          this.clearWatchdog();
+          this.currentUser = null;
+          this.profileStatus = 'idle';
+          this.profileError = null;
+          this.clearSession();
+          this.authReady = true;
           this.notify();
         }
       });
-    } catch (e) {
+    } catch (e: any) {
       console.warn('[authService] onAuthStateChanged listener notice:', e);
+      monitoringService.recordEvent('auth', 'warn', 'AUTH_LISTENER_ERROR', e?.message || 'Auth listener error');
+      this.authReady = true;
     }
 
     this.initialized = true;
     this.notify();
-  }
-
-  private saveCredentials() {
-    try {
-      localStorage.setItem(STORAGE_KEYS.PASSWORDS, JSON.stringify(this.credentials));
-    } catch (e) {
-      console.error('Failed to save credentials', e);
-    }
   }
 
   private notify() {
@@ -442,7 +701,7 @@ class AuthService {
     password: string,
     targetPortal?: 'admin' | 'counsellor' | 'client'
   ): Promise<{ success: boolean; user?: AuthUser; error?: string }> {
-    const cleanEmail = email.trim().toLowerCase();
+    const cleanEmail = (email || '').trim().toLowerCase();
     if (!cleanEmail) {
       return { success: false, error: 'PASSWORD OR EMAIL INCORRECT' };
     }
@@ -450,10 +709,9 @@ class AuthService {
       return { success: false, error: 'PASSWORD OR EMAIL INCORRECT' };
     }
 
-    const isSuperAdminEmail =
-      cleanEmail === 'ayodejiharbiodun24@gmail.com' ||
-      cleanEmail === 'ladipo.abiose@gamblepause.org' ||
-      cleanEmail === 'stevobenjo@gmail.com';
+    perfMonitor.start('authLogin');
+    this.profileStatus = 'loading';
+    this.profileError = null;
 
     try {
       let cred;
@@ -478,102 +736,43 @@ class AuthService {
         }
       }
 
-      const fbUser = cred.user;
-
-      let role: AuthUser['role'] = 'Client';
-      if (isSuperAdminEmail) {
-        role = 'Super Admin';
-      }
-
-      let clientId: string | undefined = undefined;
-      let displayName = fbUser.displayName || cleanEmail.split('@')[0];
-      let isActive = true;
-      let isDeactivated = false;
-
-      if (db) {
-        try {
-          const uDoc = await getDoc(doc(db, 'users', fbUser.uid));
-          if (uDoc.exists()) {
-            const uData = uDoc.data();
-            if (uData.role) {
-              role = isSuperAdminEmail ? 'Super Admin' : uData.role;
-            }
-            if (uData.name) displayName = uData.name;
-            if (uData.active === false || uData.status === 'Deactivated') {
-              isActive = false;
-              isDeactivated = true;
-            }
-          } else if (isSuperAdminEmail) {
-            // Ensure Super Admin profile exists in Firestore users/{uid}
-            displayName =
-              cleanEmail === 'ayodejiharbiodun24@gmail.com'
-                ? 'Abiodun Ayodeji'
-                : (cleanEmail === 'stevobenjo@gmail.com' ? 'Steven Benjamin' : 'Ladipo Abiose');
-            await setDoc(
-              doc(db, 'users', fbUser.uid),
-              {
-                id: fbUser.uid,
-                name: displayName,
-                email: cleanEmail,
-                role: 'Super Admin',
-                active: true,
-                status: 'Active',
-                authUid: fbUser.uid,
-                createdAt: serverTimestamp(),
-              },
-              { merge: true }
-            );
-          }
-
-          // Authoritative staff collection verification
-          if (!isDeactivated) {
-            const qStaff = query(collection(db, 'staff'), where('email', '==', cleanEmail));
-            const sSnap = await getDocs(qStaff);
-            if (!sSnap.empty) {
-              const sData = sSnap.docs[0].data();
-              if (sData.role) {
-                role = sData.role;
-              }
-              if (sData.active === false || sData.status === 'Deactivated') {
-                isActive = false;
-                isDeactivated = true;
-              }
-            }
-          }
-
-          // Authoritative lookup: find Firestore client where client.authUid == fbUser.uid
-          if (role === 'Client') {
-            const q = query(collection(db, 'clients'), where('authUid', '==', fbUser.uid));
-            const cSnap = await getDocs(q);
-            if (!cSnap.empty) {
-              const cDoc = cSnap.docs[0];
-              clientId = cDoc.id;
-              const cData = cDoc.data();
-              if (cData.firstName) {
-                displayName = `${cData.firstName} ${cData.lastName || ''}`.trim();
-              }
-            }
-          }
-        } catch (e) {
-          console.warn('[authService] Client/user lookup notice:', e);
-        }
+      const seq = ++this.authResolutionSeq;
+      const { user: authUser, isDeactivated, profileError } = await this.resolveUserFromFirestore(cred.user);
+      if (seq !== this.authResolutionSeq) {
+        perfMonitor.end('authLogin', { status: 'superseded' });
+        return { success: false, error: 'Session superseded by a newer authentication request.' };
       }
 
       // DEFENSE-IN-DEPTH CHECK: Deactivated accounts MUST NOT enter any protected route
-      if (!isActive || isDeactivated) {
-        await signOut(auth);
-        if (this.sessionUnsubscribe) {
-          this.sessionUnsubscribe();
-          this.sessionUnsubscribe = null;
-        }
+      if (isDeactivated) {
+        await signOut(auth).catch(() => {});
+        this.clearWatchdog();
         this.currentUser = null;
+        this.profileStatus = 'idle';
+        this.profileError = null;
         this.clearSession();
+        this.authReady = true;
         this.notify();
+        perfMonitor.end('authLogin', { status: 'deactivated' });
         return {
           success: false,
           error: 'Your account has been deactivated. Please contact an administrator.',
         };
       }
+
+      if (profileError || !authUser) {
+        this.profileStatus = 'error';
+        this.profileError = profileError || 'Unable to verify user profile from Firestore.';
+        this.authReady = true;
+        this.notify();
+        perfMonitor.end('authLogin', { status: 'profile-error' });
+        return {
+          success: false,
+          error: this.profileError,
+        };
+      }
+
+      const role = authUser.role;
 
       // Check portal restrictions
       if (
@@ -584,50 +783,77 @@ class AuthService {
         role !== 'Analyst' &&
         role !== 'Analyst / Viewer'
       ) {
-        await signOut(auth);
+        await signOut(auth).catch(() => {});
+        this.clearWatchdog();
+        this.currentUser = null;
+        this.profileStatus = 'idle';
+        this.profileError = null;
+        this.clearSession();
+        this.notify();
+        perfMonitor.end('authLogin', { status: 'forbidden' });
         return {
           success: false,
           error: 'Access Denied: This account is not authorized for administrative access.',
         };
       }
       if (targetPortal === 'counsellor' && role !== 'Counsellor' && role !== 'Super Admin') {
-        await signOut(auth);
+        await signOut(auth).catch(() => {});
+        this.clearWatchdog();
+        this.currentUser = null;
+        this.profileStatus = 'idle';
+        this.profileError = null;
+        this.clearSession();
+        this.notify();
+        perfMonitor.end('authLogin', { status: 'forbidden' });
         return {
           success: false,
           error: 'Access Denied: Counsellor credentials required.',
         };
       }
       if (targetPortal === 'client' && role !== 'Client') {
-        await signOut(auth);
+        await signOut(auth).catch(() => {});
+        this.clearWatchdog();
+        this.currentUser = null;
+        this.profileStatus = 'idle';
+        this.profileError = null;
+        this.clearSession();
+        this.notify();
+        perfMonitor.end('authLogin', { status: 'forbidden' });
         return {
           success: false,
           error: 'This account is a Staff/Admin account. Please use the Admin & Staff Login.',
         };
       }
 
-      const authUser: AuthUser = {
-        id: fbUser.uid,
-        name: displayName,
-        email: fbUser.email || cleanEmail,
-        role: role,
-        clientId: clientId,
-        username: cleanEmail.split('@')[0],
-      };
-
       this.currentUser = authUser;
+      this.profileStatus = 'resolved';
+      this.profileError = null;
       this.saveSession(authUser);
+      this.attachSessionWatchdog(cred.user.uid);
+      this.authReady = true;
       this.notify();
+
+      const loginMs = perfMonitor.end('authLogin', { role: authUser.role });
+      monitoringService.recordSlowOperation('auth.firebaseLogin', loginMs);
 
       return { success: true, user: authUser };
     } catch (err: any) {
+      perfMonitor.end('authLogin', { status: 'error' });
+      this.profileStatus = 'idle';
       console.warn('[authService] Firebase login error:', err);
+      monitoringService.recordEvent('auth', 'warn', 'LOGIN_FAILED', err?.code || err?.message || 'Login failed');
       if (err?.code === 'auth/user-disabled') {
         return {
           success: false,
           error: 'Your account has been deactivated. Please contact an administrator.',
         };
       }
-      // As requested: IF EMAIL / PASSWORD ARE INCORRECT DISPLAY "PASSWORD OR EMAIL INCORRECT"
+      if (err?.code === 'auth/network-request-failed') {
+        return {
+          success: false,
+          error: 'Network error while connecting to Firebase Authentication. Please check your internet connection.',
+        };
+      }
       return { success: false, error: 'PASSWORD OR EMAIL INCORRECT' };
     }
   }
@@ -689,19 +915,28 @@ class AuthService {
    * Log out active user and clear session immediately
    */
   public async logout(): Promise<void> {
-    if (this.sessionUnsubscribe) {
-      this.sessionUnsubscribe();
-      this.sessionUnsubscribe = null;
-    }
+    this.authResolutionSeq++;
+    this.inFlightResolveByUid.clear();
+    this.clearWatchdog();
     try {
       await signOut(auth);
     } catch (e) {
       console.warn('[authService] Firebase signOut notice:', e);
     }
     this.currentUser = null;
+    this.profileStatus = 'idle';
+    this.profileError = null;
     this.clearSession();
     try {
+      localStorage.removeItem(STORAGE_KEYS.PASSWORDS);
+      localStorage.removeItem(STORAGE_KEYS.CLIENT_ACCOUNTS);
       localStorage.removeItem('gamblepause_clients');
+      localStorage.removeItem('gamblepause_submissions');
+      localStorage.removeItem('gamblepause_case_notes');
+      localStorage.removeItem('gamblepause_notifications');
+      localStorage.removeItem('gamblepause_counsellor_assignments');
+      localStorage.removeItem('gamblepause_staff');
+      localStorage.removeItem('gamblepause_audit_logs');
     } catch {}
     this.notify();
   }
@@ -713,72 +948,39 @@ class AuthService {
     currentPasswordAttempt: string,
     newPassword: string
   ): Promise<{ success: boolean; error?: string }> {
-    if (!this.currentUser) {
-      return { success: false, error: 'No active user session.' };
+    if (!this.currentUser || !auth.currentUser || !auth.currentUser.email) {
+      return { success: false, error: 'An active Firebase Authentication session is required to change your password.' };
     }
 
     if (!newPassword || newPassword.length < 6) {
       return { success: false, error: 'New password must be at least 6 characters long.' };
     }
 
-    // 1. If user is authenticated in Firebase Auth, re-authenticate and update real Firebase password
-    if (auth.currentUser && auth.currentUser.email) {
-      try {
-        const credential = EmailAuthProvider.credential(auth.currentUser.email, currentPasswordAttempt);
-        await reauthenticateWithCredential(auth.currentUser, credential);
-        await updatePassword(auth.currentUser, newPassword);
-      } catch (fbErr: any) {
-        console.warn('[authService] Firebase password change error:', fbErr);
-        if (
-          fbErr.code === 'auth/wrong-password' ||
-          fbErr.code === 'auth/invalid-credential' ||
-          fbErr.code === 'auth/invalid-login-credentials'
-        ) {
-          return { success: false, error: 'Current password does not match.' };
-        }
-        if (fbErr.code === 'auth/weak-password') {
-          return { success: false, error: 'New password must be at least 6 characters long.' };
-        }
-        if (fbErr.code === 'auth/requires-recent-login') {
-          return {
-            success: false,
-            error: 'Security requirement: Please sign in again before updating your password.',
-          };
-        }
-        return { success: false, error: fbErr.message || 'Failed to update Firebase password.' };
-      }
-    } else {
-      // 2. Offline / local credential check if not in Firebase Auth
-      const userEmailKey = this.currentUser.email.toLowerCase();
-      const userCred =
-        this.credentials[userEmailKey] ||
-        Object.values(this.credentials).find((c) => c.userId === this.currentUser!.id);
-
-      if (userCred) {
-        const currentHash = await hashPassword(currentPasswordAttempt);
-        if (currentHash !== userCred.hash) {
-          return { success: false, error: 'Current password does not match.' };
-        }
-      }
-    }
-
-    // 3. Sync password change to backend
     try {
-      fetch('/api/auth/change-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userId: this.currentUser.id,
-          usernameOrEmail: this.currentUser.username || this.currentUser.email,
-          currentPassword: currentPasswordAttempt,
-          newPassword,
-        }),
-      }).catch((e) => console.warn('[authService] Backend change-password sync error:', e));
-    } catch (e) {
-      console.warn('[authService] Fetch change-password exception:', e);
+      const credential = EmailAuthProvider.credential(auth.currentUser.email, currentPasswordAttempt);
+      await reauthenticateWithCredential(auth.currentUser, credential);
+      await updatePassword(auth.currentUser, newPassword);
+      return { success: true };
+    } catch (fbErr: any) {
+      console.warn('[authService] Firebase password change error:', fbErr);
+      if (
+        fbErr.code === 'auth/wrong-password' ||
+        fbErr.code === 'auth/invalid-credential' ||
+        fbErr.code === 'auth/invalid-login-credentials'
+      ) {
+        return { success: false, error: 'Current password does not match.' };
+      }
+      if (fbErr.code === 'auth/weak-password') {
+        return { success: false, error: 'New password must be at least 6 characters long.' };
+      }
+      if (fbErr.code === 'auth/requires-recent-login') {
+        return {
+          success: false,
+          error: 'Security requirement: Please sign in again before updating your password.',
+        };
+      }
+      return { success: false, error: fbErr.message || 'Failed to update Firebase password.' };
     }
-
-    return { success: true };
   }
 
   /**
@@ -892,78 +1094,37 @@ class AuthService {
   }
 
   /**
-   * Register client credentials upon intake submission
+   * Synchronizes the active client's clientId onto the in-memory AuthUser session.
+   * Never stores password hashes in localStorage.
    */
   public async registerClientCredentials(
     clientId: string,
-    email: string,
-    firstName: string,
-    lastName: string,
-    password?: string
+    _email?: string,
+    _firstName?: string,
+    _lastName?: string,
+    _password?: string
   ): Promise<void> {
-    await this.init();
-
-    // Default password or custom client password
-    const pwd = password?.trim() || 'Gamblepause';
-    const hash = await hashPassword(pwd);
-
-    const emailKey = email.toLowerCase().trim();
-    const idKey = clientId.toLowerCase().trim();
-
-    const cred: StoredCredential = {
-      usernameOrEmail: email,
-      hash,
-      userId: `client-${clientId.toLowerCase()}`,
-      role: 'Client',
-      name: `${firstName} ${lastName}`.trim(),
-      clientId,
-    };
-
-    this.credentials[emailKey] = cred;
-    this.credentials[idKey] = cred;
-    this.saveCredentials();
-
-    // Sync client credentials to backend
-    try {
-      fetch('/api/auth/register-client', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client: { id: clientId, email, firstName, lastName },
-          password: pwd,
-        }),
-      }).catch((e) => console.warn('[authService] Backend register-client sync error:', e));
-    } catch (e) {
-      console.warn('[authService] Fetch register-client exception:', e);
+    if (this.currentUser && this.currentUser.role === 'Client') {
+      this.currentUser = {
+        ...this.currentUser,
+        clientId,
+      };
+      this.saveSession(this.currentUser);
+      this.notify();
     }
   }
 
   /**
-   * Register initial credentials for newly provisioned staff / superadmin
+   * Retained as no-op compatibility method; Firebase Auth is sole credential store.
    */
   public async registerInitialCredentials(
-    userId: string,
-    email: string,
-    role: UserRole,
-    name: string,
-    passwordAttempt: string
+    _userId: string,
+    _email: string,
+    _role: UserRole,
+    _name: string,
+    _passwordAttempt: string
   ): Promise<void> {
-    const hash = await hashPassword(passwordAttempt);
-    const emailKey = email.toLowerCase().trim();
-    const cred: StoredCredential = {
-      usernameOrEmail: emailKey,
-      hash,
-      userId,
-      role,
-      name,
-      active: true,
-    };
-    this.credentials[emailKey] = cred;
-    const usernameKey = emailKey.split('@')[0];
-    if (usernameKey) {
-      this.credentials[usernameKey] = cred;
-    }
-    this.saveCredentials();
+    return;
   }
 
   /**
@@ -1024,8 +1185,13 @@ class AuthService {
       }
     }
 
+    const cleanStaffCountry = String(staffUser.country || '').replace(/\s+/g, ' ').trim();
+    const validStaffCountry =
+      cleanStaffCountry && cleanStaffCountry.toLowerCase() !== 'other' ? cleanStaffCountry : undefined;
+
     const updatedStaffUser: StaffUser = {
       ...staffUser,
+      ...(validStaffCountry ? { country: validStaffCountry } : {}),
       authUid: firebaseUid,
       active: true,
     };
@@ -1041,6 +1207,7 @@ class AuthService {
             name: staffUser.name.trim(),
             email: cleanEmail,
             phone: staffUser.phone?.trim() || '',
+            ...(validStaffCountry ? { country: validStaffCountry } : {}),
             role: staffUser.role,
             active: true,
             authUid: firebaseUid,
@@ -1059,6 +1226,7 @@ class AuthService {
             name: staffUser.name.trim(),
             email: cleanEmail,
             phone: staffUser.phone?.trim() || '',
+            ...(validStaffCountry ? { country: validStaffCountry } : {}),
             role: staffUser.role,
             assignedClientsCount: staffUser.assignedClientsCount || 0,
             active: true,
@@ -1071,17 +1239,6 @@ class AuthService {
       } catch (fsErr: any) {
         console.warn('[authService] Firestore staff sync notice:', fsErr);
       }
-    }
-
-    // 3. Sync new staff to backend
-    try {
-      fetch('/api/staff', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updatedStaffUser),
-      }).catch((e) => console.warn('[authService] Backend staff create sync error:', e));
-    } catch (e) {
-      console.warn('[authService] Fetch staff create exception:', e);
     }
 
     return { success: true, user: updatedStaffUser };
@@ -1097,6 +1254,7 @@ class AuthService {
     name: string;
     email: string;
     phone?: string;
+    country?: string;
     password: string;
   }): Promise<{
     success: boolean;
@@ -1116,7 +1274,11 @@ class AuthService {
     const cleanEmail = (params.email || '').toLowerCase().trim();
     const cleanPassword = (params.password || '').trim();
     const cleanPhone = (params.phone || '').trim();
+    const cleanCountry = String(params.country || '').replace(/\s+/g, ' ').trim();
 
+    if (cleanCountry.toLowerCase() === 'other') {
+      return { success: false, error: 'Please enter the actual country name instead of "Other".' };
+    }
     if (!cleanName) {
       return { success: false, error: 'Full name is required.' };
     }
@@ -1127,12 +1289,22 @@ class AuthService {
       return { success: false, error: 'Password must be at least 6 characters long.' };
     }
 
-    // 1. Check existing credentials and staff in local state
-    if (this.credentials[cleanEmail] || this.credentials[cleanEmail.split('@')[0]]) {
-      return {
-        success: false,
-        error: `An account with email "${cleanEmail}" already exists. Duplicate Super Admin accounts cannot be created.`,
-      };
+    // 1. Check existing users/staff records in Firestore for duplicate email
+    if (db && isFirebaseConfigured) {
+      try {
+        const [existingUsersSnap, existingStaffSnap] = await Promise.all([
+          getDocs(query(collection(db, 'users'), where('email', '==', cleanEmail))),
+          getDocs(query(collection(db, 'staff'), where('email', '==', cleanEmail))),
+        ]);
+        if (!existingUsersSnap.empty || !existingStaffSnap.empty) {
+          return {
+            success: false,
+            error: `An account with email "${cleanEmail}" already exists. Duplicate Super Admin accounts cannot be created.`,
+          };
+        }
+      } catch {
+        // Proceed cleanly; Firebase Auth still enforces email uniqueness
+      }
     }
 
     // 2. Try server-side Admin SDK endpoint first if Firebase Auth session is active
@@ -1147,7 +1319,7 @@ class AuthService {
 
     if (idToken) {
       try {
-        const resp = await fetch('/api/admin/create-superadmin', {
+        const resp = await fetch(resolveApiUrl('/api/admin/create-superadmin'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1158,18 +1330,11 @@ class AuthService {
             email: cleanEmail,
             password: cleanPassword,
             phone: cleanPhone,
+            ...(cleanCountry ? { country: cleanCountry } : {}),
           }),
         });
         const data = await resp.json();
         if (resp.ok && data.success) {
-          // Register in local credentials so immediate login works
-          await this.registerInitialCredentials(
-            data.staffId || `staff-superadmin-${Date.now()}`,
-            cleanEmail,
-            'Super Admin',
-            cleanName,
-            cleanPassword
-          );
           return {
             success: true,
             uid: data.uid,
@@ -1246,6 +1411,7 @@ class AuthService {
             name: cleanName,
             email: cleanEmail,
             phone: cleanPhone,
+            ...(cleanCountry ? { country: cleanCountry } : {}),
             role: 'Super Admin',
             active: true,
             authUid: firebaseUid,
@@ -1263,6 +1429,7 @@ class AuthService {
             name: cleanName,
             email: cleanEmail,
             phone: cleanPhone,
+            ...(cleanCountry ? { country: cleanCountry } : {}),
             role: 'Super Admin',
             assignedClientsCount: 0,
             active: true,
@@ -1281,15 +1448,6 @@ class AuthService {
       }
     }
 
-    // 5. Register in local credentials
-    await this.registerInitialCredentials(
-      staffId,
-      cleanEmail,
-      'Super Admin',
-      cleanName,
-      cleanPassword
-    );
-
     return {
       success: true,
       uid: firebaseUid,
@@ -1299,17 +1457,9 @@ class AuthService {
   }
 
   /**
-   * Toggle staff account active status
+   * Toggle staff account active status in Firestore
    */
   public async toggleStaffStatus(userId: string, active: boolean): Promise<void> {
-    Object.keys(this.credentials).forEach((k) => {
-      if (this.credentials[k].userId === userId) {
-        this.credentials[k].active = active;
-      }
-    });
-    this.saveCredentials();
-
-    const status = active ? 'Active' : 'Deactivated';
     const currentAdminUid = auth.currentUser?.uid || 'super-admin';
     const now = serverTimestamp();
     const updateObj = active
@@ -1341,36 +1491,24 @@ class AuthService {
   }
 
   /**
-   * Super User resets password for a staff/counsellor account
+   * Super User triggers password reset email for a staff/counsellor account via Firebase Auth
    */
   public async resetStaffPassword(
-    userId: string,
-    temporaryPassword: string = 'Gamblepause'
+    emailOrUserId: string,
+    _temporaryPassword?: string
   ): Promise<boolean> {
-    const newHash = await hashPassword(temporaryPassword);
-    let found = false;
-    Object.keys(this.credentials).forEach((k) => {
-      if (this.credentials[k].userId === userId) {
-        this.credentials[k].hash = newHash;
-        found = true;
-      }
-    });
-    if (found) {
-      this.saveCredentials();
+    if (emailOrUserId && emailOrUserId.includes('@')) {
+      const res = await this.sendStaffPasswordResetEmail(emailOrUserId);
+      return res.success;
     }
-    return found;
+    return false;
   }
 
   /**
-   * Super User deletes a staff/counsellor account
+   * Compatibility cleanup hook
    */
-  public deleteStaffAccount(userId: string): void {
-    Object.keys(this.credentials).forEach((k) => {
-      if (this.credentials[k].userId === userId) {
-        delete this.credentials[k];
-      }
-    });
-    this.saveCredentials();
+  public deleteStaffAccount(_userId: string): void {
+    // Firebase Auth deletion is handled server-side via /api/admin/delete-auth-user
   }
 }
 

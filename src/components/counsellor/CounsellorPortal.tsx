@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useDeferredValue } from 'react';
 import {
   Users,
   LayoutDashboard,
@@ -41,17 +41,8 @@ import { AuthUser } from '../../services/authService';
 import { GamblePauseLogo } from '../common/GamblePauseLogo';
 import { createWhatsAppDirectUrl, generateWhatsAppMessage } from '../../services/whatsappService';
 import { NIGERIAN_STATES } from '../../data/demoData';
-import {
-  exportSingleClientExcel,
-  exportAssessment1Excel,
-  exportAssessment2Excel,
-  exportAssessment3Excel,
-  exportAssessment4Excel,
-  exportAssessment5Excel,
-  exportDiagnosticScreenExcel,
-  exportGPDSExcel,
-  exportFeedbackExcel,
-} from '../../services/exportService';
+import { getClientDisplayCountry } from '../../data/countries';
+import { exportAssessment1Excel } from '../../services/exportService';
 
 interface CounsellorPortalProps {
   user: AuthUser;
@@ -66,8 +57,11 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
   const [clientCaseNotes, setClientCaseNotes] = useState<CaseNote[]>([]);
   const [notifications, setNotifications] = useState<NotificationLog[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [copiedClientId, setCopiedClientId] = useState<string | null>(null);
-  const [isLoadingCaseload, setIsLoadingCaseload] = useState(!dataService.isAuthoritativeLoaded());
+  const [isLoadingCaseload, setIsLoadingCaseload] = useState(
+    !(dataService.isClientsLoaded() || dataService.isAuthoritativeLoaded())
+  );
 
   // Case note draft
   const [newNoteContent, setNewNoteContent] = useState('');
@@ -75,6 +69,7 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
   const [newNoteTag, setNewNoteTag] = useState('Clinical Check-in');
   const [isSavingNote, setIsSavingNote] = useState(false);
   const [noteSuccess, setNoteSuccess] = useState(false);
+  const [noteError, setNoteError] = useState<string | null>(null);
 
   // Security test lookup
   const [manualLookupId, setManualLookupId] = useState('');
@@ -100,16 +95,33 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
   useEffect(() => {
     loadData();
     let isMounted = true;
-    dataService.ensureAuthoritativeData().finally(() => {
-      if (isMounted) {
-        loadData();
-        setIsLoadingCaseload(false);
-      }
-    });
+    if (!(dataService.isClientsLoaded() || dataService.isAuthoritativeLoaded())) {
+      dataService.ensureAuthoritativeData().finally(() => {
+        if (isMounted) {
+          loadData();
+          setIsLoadingCaseload(false);
+        }
+      });
+    } else {
+      setIsLoadingCaseload(false);
+    }
     const unsub = dataService.subscribe(() => {
       if (isMounted) {
         loadData();
-        setIsLoadingCaseload(false);
+        setSelectedClient((prev) => {
+          if (!prev) return null;
+          const refreshed = dataService.getClientById(prev.id) || prev;
+          setClientSubmissions(dataService.getSubmissionsByClientId(refreshed.id));
+          setClientCaseNotes(dataService.getCaseNotes(refreshed.id));
+          return refreshed;
+        });
+        if (
+          dataService.isClientsLoaded() ||
+          dataService.isAuthoritativeLoaded() ||
+          dataService.getSyncStatus() === 'error'
+        ) {
+          setIsLoadingCaseload(false);
+        }
       }
     });
     return () => {
@@ -124,14 +136,15 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
   const availableCountries = useMemo(() => {
     const set = new Set<string>();
     clients.forEach((c) => {
-      if (c.country && c.country !== 'Not specified') {
-        set.add(c.country);
+      const displayCountry = getClientDisplayCountry(c);
+      if (displayCountry && displayCountry !== 'Not specified') {
+        set.add(displayCountry);
       }
     });
-    set.add('Nigeria');
-    set.add('Ghana');
-    set.add('Other African Countries');
-    return Array.from(set).sort();
+    if (set.size === 0) {
+      set.add('Nigeria');
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [clients]);
 
   // Dynamically extract available states for selected country within counsellor's caseload
@@ -140,7 +153,7 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
     const countryClients = selectedCountry === 'all'
       ? clients
       : clients.filter((c) => {
-          const cCountry = c.country || (NIGERIAN_STATES.includes(c.state) ? 'Nigeria' : 'Not specified');
+          const cCountry = getClientDisplayCountry(c);
           return cCountry.toLowerCase() === selectedCountry.toLowerCase();
         });
 
@@ -166,7 +179,7 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
     return clients.filter((c) => {
       // 1. Country filter (AND logic)
       if (selectedCountry !== 'all') {
-        const cCountry = c.country || (NIGERIAN_STATES.includes(c.state) ? 'Nigeria' : 'Not specified');
+        const cCountry = getClientDisplayCountry(c);
         if (cCountry.toLowerCase() !== selectedCountry.toLowerCase()) {
           return false;
         }
@@ -212,7 +225,7 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
       }
 
       // 7. Search query filter (crash-proof)
-      if (searchQuery.trim() && !matchClientSearch(c, searchQuery)) {
+      if (deferredSearchQuery.trim() && !matchClientSearch(c, deferredSearchQuery)) {
         return false;
       }
 
@@ -226,7 +239,7 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
     selectedGender,
     selectedRiskLevel,
     dateRange,
-    searchQuery,
+    deferredSearchQuery,
   ]);
 
   // Compute dashboard metrics dynamically from filteredCaseload
@@ -295,18 +308,25 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
     setSearchQuery('');
   };
 
-  const handleExportCaseloadSummary = () => {
-    const allSubs = dataService.getSubmissions();
-    const authorizedSubs = allSubs.filter((s) => filteredCaseload.some((c) => c.id === s.clientId));
-    exportAssessment1Excel(authorizedSubs, filteredCaseload);
-    setExportNotice(`Caseload summary exported successfully (${filteredCaseload.length} clients).`);
-    setTimeout(() => setExportNotice(null), 4000);
+  const handleExportCaseloadSummary = async () => {
+    try {
+      await dataService.ensureSubmissionsLoaded();
+      const allSubs = dataService.getSubmissions();
+      const authorizedSubs = allSubs.filter((s) => filteredCaseload.some((c) => c.id === s.clientId));
+      await exportAssessment1Excel(authorizedSubs, filteredCaseload);
+      setExportNotice(`Caseload summary exported successfully (${filteredCaseload.length} clients).`);
+      setTimeout(() => setExportNotice(null), 4000);
+    } catch (err: any) {
+      setExportNotice(`Export failed: ${err?.message || 'Unable to generate Excel file.'}`);
+      setTimeout(() => setExportNotice(null), 5000);
+    }
   };
 
   const handleSelectClient = (c: Client) => {
     const verified = dataService.getClientById(c.id);
     if (!verified) {
-      alert('ACCESS DENIED: You are not authorized to view this client.');
+      setExportNotice('Access denied: you are not authorized to view this client record.');
+      setTimeout(() => setExportNotice(null), 5000);
       return;
     }
     setSelectedClient(verified);
@@ -315,6 +335,11 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
     setNewNoteContent('');
     setNewFollowUpDate('');
     setNoteSuccess(false);
+    // Fetch scoped submissions & case notes on demand
+    dataService.fetchClientDetailBundle(verified.id).then(() => {
+      setClientSubmissions(dataService.getSubmissionsByClientId(verified.id));
+      setClientCaseNotes(dataService.getCaseNotes(verified.id));
+    });
   };
 
   const handleCopyLink = (client: Client, e?: React.MouseEvent) => {
@@ -342,13 +367,15 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
     handleSelectClient(res);
   };
 
-  const handleAddCaseNote = (e: React.FormEvent) => {
+  const handleAddCaseNote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedClient || !newNoteContent.trim()) return;
 
+    setNoteError(null);
+    setNoteSuccess(false);
     setIsSavingNote(true);
     try {
-      dataService.addCaseNote(
+      await dataService.addCaseNote(
         selectedClient.id,
         newNoteContent.trim(),
         newFollowUpDate || undefined,
@@ -360,7 +387,7 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
       setNoteSuccess(true);
       setTimeout(() => setNoteSuccess(false), 3500);
     } catch (err: any) {
-      alert(err.message || 'Failed to save case note');
+      setNoteError(err?.message || 'Failed to save case note to Firestore.');
     } finally {
       setIsSavingNote(false);
     }
@@ -404,7 +431,12 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
             <div className="text-xs text-gray-600 font-medium leading-tight">
               <span className="font-bold text-gray-950 block">{user.name}</span>
               <span className="text-red-600 font-semibold text-[11px]">
-                Caseload: {dataService.isAuthoritativeLoaded() ? `${totalCaseload} clients` : 'Loading...'}
+                Caseload:{' '}
+                {isLoadingCaseload
+                  ? 'Loading...'
+                  : dataService.getSyncStatus() === 'error'
+                  ? 'Sync Error'
+                  : `${totalCaseload} clients`}
               </span>
             </div>
           </div>
@@ -527,13 +559,32 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
 
       {/* Main Content Area */}
       <main className="flex-1 max-w-7xl mx-auto w-full px-4 py-6">
-        {!dataService.isAuthoritativeLoaded() ? (
+        {isLoadingCaseload ? (
           <div className="bg-white rounded-2xl p-6 border border-gray-200 shadow-sm flex items-center justify-center py-24">
             <div className="text-center space-y-3">
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-red-600 mx-auto"></div>
               <p className="text-sm font-bold text-gray-800">Connecting to Cloud Firestore...</p>
               <p className="text-xs text-gray-400">Loading assigned counsellor caseload</p>
             </div>
+          </div>
+        ) : dataService.getSyncStatus() === 'error' && clients.length === 0 ? (
+          <div className="bg-white rounded-2xl p-8 border border-red-200 shadow-sm text-center max-w-lg mx-auto my-12 space-y-4">
+            <AlertTriangle className="w-8 h-8 text-red-600 mx-auto" />
+            <h2 className="text-base font-bold text-gray-900">Unable to Load Counsellor Caseload</h2>
+            <p className="text-xs text-gray-600">
+              {dataService.getSyncError() || 'A network or permission error occurred while retrieving your assigned clients.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setIsLoadingCaseload(true);
+                dataService.retrySync().finally(() => setIsLoadingCaseload(false));
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry Sync</span>
+            </button>
           </div>
         ) : selectedClient ? (
           <div className="space-y-6">
@@ -768,6 +819,12 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
                     <Save className="w-3.5 h-3.5" />
                     <span>{isSavingNote ? 'Saving...' : 'Save Case Note'}</span>
                   </button>
+
+                  {noteError && (
+                    <div className="text-xs text-red-700 font-bold text-center bg-red-50 border border-red-200 py-1.5 px-2.5 rounded-lg">
+                      {noteError}
+                    </div>
+                  )}
 
                   {noteSuccess && (
                     <div className="text-xs text-emerald-700 font-bold text-center bg-emerald-50 border border-emerald-200 py-1.5 rounded-lg">
@@ -1344,7 +1401,11 @@ export const CounsellorPortal: React.FC<CounsellorPortalProps> = ({ user, onLogo
                                   </span>
                                 </div>
                                 <p className="text-xs text-gray-500">
-                                  {client.location}, {client.state} &bull; Stage: {client.currentStageName}
+                                  {client.location ? `${client.location}, ` : ''}{client.state}
+                                  {(() => {
+                                    const cCountry = getClientDisplayCountry(client);
+                                    return cCountry !== 'Not specified' ? ` (${cCountry})` : '';
+                                  })()} &bull; Stage: {client.currentStageName}
                                 </p>
                               </div>
                             </div>

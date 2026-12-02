@@ -1,6 +1,15 @@
 import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
 import { getAuth, Auth } from 'firebase/auth';
-import { getFirestore, Firestore } from 'firebase/firestore';
+import {
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  doc,
+  getDocFromServer,
+  Firestore,
+} from 'firebase/firestore';
+import { perfMonitor } from '../utils/perfMonitor';
 
 // Authoritative Firebase Web App configuration for gamblepause-africa
 const getEnv = (key: string): string => {
@@ -29,9 +38,52 @@ const firebaseConfig = {
 // Authoritative production flag: gamblepause-africa is always configured
 export const isFirebaseConfigured = true;
 
-// Initialize Firebase App, Auth, and Cloud Firestore
-const app: FirebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+perfMonitor.start('firebaseInit');
+
+// Initialize Firebase App, Auth, and Cloud Firestore with IndexedDB persistence
+const isNewApp = getApps().length === 0;
+const app: FirebaseApp = isNewApp ? initializeApp(firebaseConfig) : getApp();
 const auth: Auth = getAuth(app);
-const db: Firestore = getFirestore(app);
+
+let db: Firestore;
+try {
+  if (typeof window !== 'undefined' && isNewApp) {
+    db = initializeFirestore(app, {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    });
+  } else {
+    db = getFirestore(app);
+  }
+} catch {
+  // Fallback if Firestore was already initialized in this module context
+  db = getFirestore(app);
+}
+
+perfMonitor.end('firebaseInit', { projectId: firebaseConfig.projectId });
+
+// Non-blocking boot connectivity check per Firebase integration guidelines
+let connectionChecked = false;
+export async function verifyFirestoreConnection(): Promise<boolean> {
+  if (connectionChecked) return true;
+  connectionChecked = true;
+  try {
+    await getDocFromServer(doc(db, 'settings', 'app'));
+    return true;
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.warn('[Firebase] Client appears offline during initial server connectivity check.');
+    }
+    return false;
+  }
+}
+
+if (typeof window !== 'undefined') {
+  // Run non-blocking connectivity probe after microtask yield so initial paint is never delayed
+  queueMicrotask(() => {
+    verifyFirestoreConnection().catch(() => {});
+  });
+}
 
 export { app, auth, db, firebaseConfig };

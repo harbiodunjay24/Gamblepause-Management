@@ -33,6 +33,8 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
   const [workflows, setWorkflows] = useState<WorkflowStage[]>([]);
   const [forms, setForms] = useState<FormDefinition[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [retryToken, setRetryToken] = useState(0);
 
   useEffect(() => {
     let isMounted = true;
@@ -40,6 +42,7 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
     async function loadClientRecord(showLoadingSpinner: boolean = false) {
       if (showLoadingSpinner) {
         setIsLoading(true);
+        setLookupError(null);
       }
       const authUid = auth.currentUser?.uid || user.id;
 
@@ -49,8 +52,11 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
       if (authUid) {
         try {
           foundClient = await dataService.getClientByAuthUid(authUid);
-        } catch (err) {
+        } catch (err: any) {
           console.warn('[ClientPortal] Authoritative client lookup notice:', err);
+          if (isMounted) {
+            setLookupError(err?.message || 'Unable to verify your client profile from Cloud Firestore.');
+          }
         }
       }
 
@@ -61,6 +67,9 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
 
       if (isMounted) {
         if (foundClient) {
+          if (showLoadingSpinner) {
+            dataService.fetchClientDetailBundle(foundClient.id).catch(() => {});
+          }
           setClient((prev) => {
             if (prev && prev.id === foundClient.id && prev.lastActivityDate === foundClient.lastActivityDate && prev.status === foundClient.status && prev.currentStageId === foundClient.currentStageId && prev.nextAssessmentId === foundClient.nextAssessmentId) {
               return prev;
@@ -89,7 +98,7 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
       isMounted = false;
       unsub();
     };
-  }, [user.clientId, user.id]);
+  }, [user.clientId, user.id, retryToken]);
 
   if (isLoading) {
     return (
@@ -100,24 +109,45 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
   }
 
   if (!client) {
+    const syncError = lookupError || dataService.getSyncError();
     return (
       <div className="min-h-screen bg-gray-50 text-gray-900 flex flex-col items-center justify-center p-4">
         <div className="bg-white border border-gray-200 p-8 rounded-3xl max-w-md w-full text-center space-y-4 shadow-sm">
           <div className="w-12 h-12 rounded-2xl bg-red-50 text-red-600 border border-red-200 flex items-center justify-center mx-auto">
-            <Lock className="w-6 h-6" />
+            {syncError ? <AlertTriangle className="w-6 h-6" /> : <Lock className="w-6 h-6" />}
           </div>
-          <h2 className="text-xl font-black text-gray-950">Client Record Not Found</h2>
+          <h2 className="text-xl font-black text-gray-950">
+            {syncError ? 'Unable to Connect to Client Record' : 'Client Record Not Found'}
+          </h2>
           <p className="text-sm text-gray-500">
-            We could not find an active client profile associated with your login credentials.
+            {syncError
+              ? syncError
+              : 'We could not find an active client profile associated with your login credentials.'}
           </p>
           <div className="pt-2 space-y-2">
+            {syncError && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsLoading(true);
+                  dataService.retrySync().finally(() => setRetryToken((t) => t + 1));
+                }}
+                className="w-full py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-bold transition-colors cursor-pointer shadow-xs"
+              >
+                Retry Connection
+              </button>
+            )}
             <a
               href="/intake"
               onClick={(e) => {
                 e.preventDefault();
                 window.location.href = '/intake';
               }}
-              className="w-full py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-bold transition-colors cursor-pointer shadow-xs block text-center"
+              className={`w-full py-2.5 rounded-xl text-sm font-bold transition-colors cursor-pointer shadow-xs block text-center ${
+                syncError
+                  ? 'border border-gray-200 hover:bg-gray-50 text-gray-700'
+                  : 'bg-red-600 hover:bg-red-700 text-white'
+              }`}
             >
               Complete Client Registration
             </a>
@@ -448,9 +478,14 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
         {/* Assigned Counsellor Support Card */}
         {(() => {
           const contact = dataService.getAssignedCounsellorContact(client);
-          const counsellorDisplayName = contact?.name || client.assignedCounsellorName || 'Assigned GamblePause Clinical Team';
-          const counsellorPhone = contact?.phone || client.assignedCounsellorPhone;
-          const counsellorWhatsApp = contact?.whatsappNumber || client.assignedCounsellorWhatsApp || counsellorPhone;
+          const hasAssignedCounsellor = Boolean(client.assignedCounsellorId && (contact?.name || client.assignedCounsellorName));
+          const counsellorDisplayName = hasAssignedCounsellor
+            ? (contact?.name || client.assignedCounsellorName || 'Assigned Clinical Counsellor')
+            : 'Awaiting Counsellor Assignment';
+          const counsellorPhone = hasAssignedCounsellor ? (contact?.phone || client.assignedCounsellorPhone) : undefined;
+          const counsellorWhatsApp = hasAssignedCounsellor
+            ? (contact?.whatsappNumber || client.assignedCounsellorWhatsApp || counsellorPhone)
+            : undefined;
 
           const cleanPhoneForTel = counsellorPhone ? counsellorPhone.replace(/[^0-9+]/g, '') : '';
           const cleanWhatsAppDigits = counsellorWhatsApp ? counsellorWhatsApp.replace(/[^0-9]/g, '') : '';
@@ -472,7 +507,11 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
                     {counsellorDisplayName}
                   </div>
                   <div className="text-xs text-gray-600 mt-0.5 flex flex-wrap items-center gap-2">
-                    {counsellorPhone ? (
+                    {!hasAssignedCounsellor ? (
+                      <span>
+                        A Super Admin has been notified to assign an active counsellor to your profile. You can continue your assessments safely.
+                      </span>
+                    ) : counsellorPhone ? (
                       <span className="font-bold text-gray-900 flex items-center gap-1">
                         <PhoneCall className="w-3.5 h-3.5 text-red-600" />
                         <span>Direct line: <strong className="font-mono text-gray-950">{counsellorPhone}</strong></span>

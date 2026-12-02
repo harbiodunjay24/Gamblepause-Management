@@ -1,6 +1,5 @@
-import * as XLSX from 'xlsx';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import type * as XLSXType from 'xlsx';
+import type { jsPDF as JsPDFInstance } from 'jspdf';
 import {
   Client,
   AssessmentSubmission,
@@ -11,6 +10,7 @@ import {
   SECTION_5_DIAGNOSTIC_QUESTIONS,
   SECTION_6_GPDS_QUESTIONS,
 } from '../data/gamblepauseMaterials';
+import { getClientDisplayCountry } from '../data/countries';
 
 // Standardized Question Text Lookup Map for Clean Readable Excel Exports
 export const QUESTION_TEXT_MAP: Record<string, string> = {
@@ -19,6 +19,7 @@ export const QUESTION_TEXT_MAP: Record<string, string> = {
   sec1_age: 'Age',
   sec1_sex: 'Sex / Gender',
   sec1_marital_status: 'Marital Status',
+  sec1_country: 'Country',
   sec1_occupation: 'Occupation',
   sec1_betting_platform: 'What Online Betting Platform do you use?',
   sec1_first_bet_age: 'Age when you placed your first Bet?',
@@ -198,7 +199,7 @@ export function buildBiodataSheetData(clients: Client[]): any[][] {
     c.address || '',
     c.state || '',
     c.location || '',
-    c.country || 'Nigeria',
+    getClientDisplayCountry(c),
     c.occupation || '',
     c.maritalStatus || 'Unspecified',
     c.howHeard || '',
@@ -924,14 +925,54 @@ export function buildAssessmentSummarySheetData(
 // EXCEL EXPORT ORCHESTRATION FUNCTIONS
 // ----------------------------------------------------
 
-function appendSheet(wb: XLSX.WorkBook, data: any[][], sheetName: string) {
-  const ws = XLSX.utils.aoa_to_sheet(data);
+async function loadXLSX() {
+  return await import('xlsx');
+}
+
+async function loadPDF() {
+  const [{ jsPDF }, autoTableMod] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable'),
+  ]);
+  return { jsPDF, autoTable: autoTableMod.default };
+}
+
+/**
+ * Neutralizes spreadsheet formula injection (CSV/XLSX DDE/formula execution)
+ * by prefixing untrusted string cells starting with =, +, -, @, tab, or CR with a single quote.
+ * Numeric values (typeof val === 'number') remain untouched as native numbers.
+ */
+export function sanitizeSpreadsheetCell(val: any): any {
+  if (typeof val !== 'string') return val;
+  if (val.length === 0) return val;
+  const firstChar = val[0];
+  const trimmedFirst = val.trimStart()[0];
+  if (
+    firstChar === '=' ||
+    firstChar === '+' ||
+    firstChar === '-' ||
+    firstChar === '@' ||
+    firstChar === '\t' ||
+    firstChar === '\r' ||
+    trimmedFirst === '=' ||
+    trimmedFirst === '@'
+  ) {
+    return `'${val}`;
+  }
+  return val;
+}
+
+function appendSheet(XLSX: typeof XLSXType, wb: XLSXType.WorkBook, data: any[][], sheetName: string) {
+  const sanitizedData = data.map((row, rowIdx) =>
+    rowIdx === 0 ? row : row.map((cell) => sanitizeSpreadsheetCell(cell))
+  );
+  const ws = XLSX.utils.aoa_to_sheet(sanitizedData);
 
   // Auto-fit column widths
-  const colWidths = data[0]?.map((_, colIdx) => {
+  const colWidths = sanitizedData[0]?.map((_, colIdx) => {
     let maxLen = 10;
-    for (let r = 0; r < Math.min(data.length, 50); r++) {
-      const cell = data[r][colIdx];
+    for (let r = 0; r < Math.min(sanitizedData.length, 50); r++) {
+      const cell = sanitizedData[r][colIdx];
       if (cell !== undefined && cell !== null) {
         const len = String(cell).length;
         if (len > maxLen) maxLen = Math.min(len, 60);
@@ -945,196 +986,207 @@ function appendSheet(wb: XLSX.WorkBook, data: any[][], sheetName: string) {
 }
 
 // Option 1: Biodata Export
-export function exportBiodataExcel(clients: Client[]): void {
+export async function exportBiodataExcel(clients: Client[]): Promise<void> {
+  const XLSX = await loadXLSX();
   const wb = XLSX.utils.book_new();
   const data = buildBiodataSheetData(clients);
-  appendSheet(wb, data, 'Client Biodata');
+  appendSheet(XLSX, wb, data, 'Client Biodata');
   const filename = `GamblePause-Client-Biodata-${new Date().toISOString().slice(0, 10)}.xlsx`;
   XLSX.writeFile(wb, filename);
 }
 
 // Option 2: Assessment 1 Export (includes Q&A, Diagnostic Screen, GPDS, Biodata)
-export function exportAssessment1Excel(
+export async function exportAssessment1Excel(
   submissions: AssessmentSubmission[],
   clients: Client[]
-): void {
+): Promise<void> {
+  const XLSX = await loadXLSX();
   const clientsMap = new Map(clients.map((c) => [c.id, c]));
   const wb = XLSX.utils.book_new();
 
   const ass1Data = buildAssessment1SheetData(submissions, clientsMap);
-  appendSheet(wb, ass1Data, 'Assessment 1 Q&A');
+  appendSheet(XLSX, wb, ass1Data, 'Assessment 1 Q&A');
 
   const diagData = buildDiagnosticScreenSheetData(submissions, clientsMap);
-  appendSheet(wb, diagData, 'Diagnostic Screen (19 Qs)');
+  appendSheet(XLSX, wb, diagData, 'Diagnostic Screen (19 Qs)');
 
   const gpdsData = buildGPDSSheetData(submissions, clientsMap);
-  appendSheet(wb, gpdsData, 'GPDS Screen (10 Qs)');
+  appendSheet(XLSX, wb, gpdsData, 'GPDS Screen (10 Qs)');
 
   const bioData = buildBiodataSheetData(clients);
-  appendSheet(wb, bioData, 'Client Biodata');
+  appendSheet(XLSX, wb, bioData, 'Client Biodata');
 
   const filename = `GamblePause-Assessment-1-Responses-${new Date().toISOString().slice(0, 10)}.xlsx`;
   XLSX.writeFile(wb, filename);
 }
 
 // Option 2b: Diagnostic Screen Export (19 items)
-export function exportDiagnosticScreenExcel(
+export async function exportDiagnosticScreenExcel(
   submissions: AssessmentSubmission[],
   clients: Client[]
-): void {
+): Promise<void> {
+  const XLSX = await loadXLSX();
   const clientsMap = new Map(clients.map((c) => [c.id, c]));
   const wb = XLSX.utils.book_new();
   const diagData = buildDiagnosticScreenSheetData(submissions, clientsMap);
-  appendSheet(wb, diagData, 'Diagnostic Screen (19 Qs)');
+  appendSheet(XLSX, wb, diagData, 'Diagnostic Screen (19 Qs)');
   const filename = `GamblePause-Diagnostic-Screen-19-${new Date().toISOString().slice(0, 10)}.xlsx`;
   XLSX.writeFile(wb, filename);
 }
 
 // Option 2c: GPDS Severity Scale Export (10 items)
-export function exportGPDSExcel(
+export async function exportGPDSExcel(
   submissions: AssessmentSubmission[],
   clients: Client[]
-): void {
+): Promise<void> {
+  const XLSX = await loadXLSX();
   const clientsMap = new Map(clients.map((c) => [c.id, c]));
   const wb = XLSX.utils.book_new();
   const gpdsData = buildGPDSSheetData(submissions, clientsMap);
-  appendSheet(wb, gpdsData, 'GPDS Severity Scale (10 Qs)');
+  appendSheet(XLSX, wb, gpdsData, 'GPDS Severity Scale (10 Qs)');
   const filename = `GamblePause-GPDS-Severity-Scale-${new Date().toISOString().slice(0, 10)}.xlsx`;
   XLSX.writeFile(wb, filename);
 }
 
 // Option 3: Assessment 2.0 Export
-export function exportAssessment2Excel(
+export async function exportAssessment2Excel(
   submissions: AssessmentSubmission[],
   clients: Client[]
-): void {
+): Promise<void> {
+  const XLSX = await loadXLSX();
   const clientsMap = new Map(clients.map((c) => [c.id, c]));
   const wb = XLSX.utils.book_new();
 
   const ass2Data = buildAssessment2SheetData(submissions, clientsMap);
-  appendSheet(wb, ass2Data, 'Assessment 2.0 Responses');
+  appendSheet(XLSX, wb, ass2Data, 'Assessment 2.0 Responses');
 
   const filename = `GamblePause-Assessment-2-Responses-${new Date().toISOString().slice(0, 10)}.xlsx`;
   XLSX.writeFile(wb, filename);
 }
 
 // Option 4: Assessment 3.0 Export
-export function exportAssessment3Excel(
+export async function exportAssessment3Excel(
   submissions: AssessmentSubmission[],
   clients: Client[]
-): void {
+): Promise<void> {
+  const XLSX = await loadXLSX();
   const clientsMap = new Map(clients.map((c) => [c.id, c]));
   const wb = XLSX.utils.book_new();
 
   const ass3Data = buildAssessment3SheetData(submissions, clientsMap);
-  appendSheet(wb, ass3Data, 'Assessment 3.0 Responses');
+  appendSheet(XLSX, wb, ass3Data, 'Assessment 3.0 Responses');
 
   const filename = `GamblePause-Assessment-3-Responses-${new Date().toISOString().slice(0, 10)}.xlsx`;
   XLSX.writeFile(wb, filename);
 }
 
 // Option 5: Assessment 4.0 Export
-export function exportAssessment4Excel(
+export async function exportAssessment4Excel(
   submissions: AssessmentSubmission[],
   clients: Client[]
-): void {
+): Promise<void> {
+  const XLSX = await loadXLSX();
   const clientsMap = new Map(clients.map((c) => [c.id, c]));
   const wb = XLSX.utils.book_new();
 
   const ass4Data = buildAssessment4SheetData(submissions, clientsMap);
-  appendSheet(wb, ass4Data, 'Assessment 4.0 Responses');
+  appendSheet(XLSX, wb, ass4Data, 'Assessment 4.0 Responses');
 
   const filename = `GamblePause-Assessment-4-Responses-${new Date().toISOString().slice(0, 10)}.xlsx`;
   XLSX.writeFile(wb, filename);
 }
 
 // Option 6: Assessment 5.0 Export
-export function exportAssessment5Excel(
+export async function exportAssessment5Excel(
   submissions: AssessmentSubmission[],
   clients: Client[]
-): void {
+): Promise<void> {
+  const XLSX = await loadXLSX();
   const clientsMap = new Map(clients.map((c) => [c.id, c]));
   const wb = XLSX.utils.book_new();
 
   const ass5Data = buildAssessment5SheetData(submissions, clientsMap);
-  appendSheet(wb, ass5Data, 'Assessment 5.0 Responses');
+  appendSheet(XLSX, wb, ass5Data, 'Assessment 5.0 Responses');
 
   const filename = `GamblePause-Assessment-5-Responses-${new Date().toISOString().slice(0, 10)}.xlsx`;
   XLSX.writeFile(wb, filename);
 }
 
 // Option 7: Feedback Export
-export function exportFeedbackExcel(
+export async function exportFeedbackExcel(
   submissions: AssessmentSubmission[],
   clients: Client[]
-): void {
+): Promise<void> {
+  const XLSX = await loadXLSX();
   const clientsMap = new Map(clients.map((c) => [c.id, c]));
   const wb = XLSX.utils.book_new();
 
   const fbData = buildFeedbackSheetData(submissions, clientsMap);
-  appendSheet(wb, fbData, 'Feedback Responses');
+  appendSheet(XLSX, wb, fbData, 'Feedback Responses');
 
   const filename = `GamblePause-Feedback-Responses-${new Date().toISOString().slice(0, 10)}.xlsx`;
   XLSX.writeFile(wb, filename);
 }
 
 // Option 8: COMPLETE CLIENT DATA EXPORT (Multi-Sheet Workbook 1-12)
-export function exportCompleteClientDataExcel(
+export async function exportCompleteClientDataExcel(
   clients: Client[],
   submissions: AssessmentSubmission[],
   assignments: CounsellorAssignmentHistory[],
   caseNotes: CaseNote[]
-): void {
+): Promise<void> {
+  const XLSX = await loadXLSX();
   const clientsMap = new Map(clients.map((c) => [c.id, c]));
   const wb = XLSX.utils.book_new();
 
   // Sheet 1 — Biodata
-  appendSheet(wb, buildBiodataSheetData(clients), 'Biodata');
+  appendSheet(XLSX, wb, buildBiodataSheetData(clients), 'Biodata');
 
   // Sheet 2 — Assessment 1
-  appendSheet(wb, buildAssessment1SheetData(submissions, clientsMap), 'Assessment 1');
+  appendSheet(XLSX, wb, buildAssessment1SheetData(submissions, clientsMap), 'Assessment 1');
 
   // Sheet 3 — Diagnostic Screen
-  appendSheet(wb, buildDiagnosticScreenSheetData(submissions, clientsMap), 'Diagnostic Screen');
+  appendSheet(XLSX, wb, buildDiagnosticScreenSheetData(submissions, clientsMap), 'Diagnostic Screen');
 
   // Sheet 4 — GPDS
-  appendSheet(wb, buildGPDSSheetData(submissions, clientsMap), 'GPDS');
+  appendSheet(XLSX, wb, buildGPDSSheetData(submissions, clientsMap), 'GPDS');
 
   // Sheet 5 — Assessment 2.0
-  appendSheet(wb, buildAssessment2SheetData(submissions, clientsMap), 'Assessment 2.0');
+  appendSheet(XLSX, wb, buildAssessment2SheetData(submissions, clientsMap), 'Assessment 2.0');
 
   // Sheet 6 — Assessment 3.0
-  appendSheet(wb, buildAssessment3SheetData(submissions, clientsMap), 'Assessment 3.0');
+  appendSheet(XLSX, wb, buildAssessment3SheetData(submissions, clientsMap), 'Assessment 3.0');
 
   // Sheet 7 — Assessment 4.0
-  appendSheet(wb, buildAssessment4SheetData(submissions, clientsMap), 'Assessment 4.0');
+  appendSheet(XLSX, wb, buildAssessment4SheetData(submissions, clientsMap), 'Assessment 4.0');
 
   // Sheet 8 — Assessment 5.0
-  appendSheet(wb, buildAssessment5SheetData(submissions, clientsMap), 'Assessment 5.0');
+  appendSheet(XLSX, wb, buildAssessment5SheetData(submissions, clientsMap), 'Assessment 5.0');
 
   // Sheet 9 — Feedback
-  appendSheet(wb, buildFeedbackSheetData(submissions, clientsMap), 'Feedback');
+  appendSheet(XLSX, wb, buildFeedbackSheetData(submissions, clientsMap), 'Feedback');
 
   // Sheet 10 — Counsellor Assignments
-  appendSheet(wb, buildAssignmentsSheetData(assignments, clientsMap), 'Counsellor Assignments');
+  appendSheet(XLSX, wb, buildAssignmentsSheetData(assignments, clientsMap), 'Counsellor Assignments');
 
   // Sheet 11 — Case Notes
-  appendSheet(wb, buildCaseNotesSheetData(caseNotes, clientsMap), 'Case Notes');
+  appendSheet(XLSX, wb, buildCaseNotesSheetData(caseNotes, clientsMap), 'Case Notes');
 
   // Sheet 12 — Assessment Summary
-  appendSheet(wb, buildAssessmentSummarySheetData(submissions, clientsMap), 'Assessment Summary');
+  appendSheet(XLSX, wb, buildAssessmentSummarySheetData(submissions, clientsMap), 'Assessment Summary');
 
   const filename = `GamblePause-COMPLETE-CLIENT-DATA-${new Date().toISOString().slice(0, 10)}.xlsx`;
   XLSX.writeFile(wb, filename);
 }
 
 // Export Single Client Case File
-export function exportSingleClientExcel(
+export async function exportSingleClientExcel(
   client: Client,
   submissions: AssessmentSubmission[],
   assignments: CounsellorAssignmentHistory[],
   caseNotes: CaseNote[]
-): void {
+): Promise<void> {
+  const XLSX = await loadXLSX();
   const clientClients = [client];
   const clientSubmissions = submissions.filter((s) => s.clientId === client.id);
   const clientAssignments = assignments.filter((a) => a.clientId === client.id);
@@ -1144,40 +1196,40 @@ export function exportSingleClientExcel(
   const wb = XLSX.utils.book_new();
 
   // Sheet 1: Biodata
-  appendSheet(wb, buildBiodataSheetData(clientClients), 'Biodata');
+  appendSheet(XLSX, wb, buildBiodataSheetData(clientClients), 'Biodata');
 
   // Sheet 2: Assessment 1
-  appendSheet(wb, buildAssessment1SheetData(clientSubmissions, clientsMap), 'Assessment 1');
+  appendSheet(XLSX, wb, buildAssessment1SheetData(clientSubmissions, clientsMap), 'Assessment 1');
 
   // Sheet 3: Diagnostic Screen
-  appendSheet(wb, buildDiagnosticScreenSheetData(clientSubmissions, clientsMap), 'Diagnostic Screen');
+  appendSheet(XLSX, wb, buildDiagnosticScreenSheetData(clientSubmissions, clientsMap), 'Diagnostic Screen');
 
   // Sheet 4: GPDS
-  appendSheet(wb, buildGPDSSheetData(clientSubmissions, clientsMap), 'GPDS');
+  appendSheet(XLSX, wb, buildGPDSSheetData(clientSubmissions, clientsMap), 'GPDS');
 
   // Sheet 5: Assessment 2.0
-  appendSheet(wb, buildAssessment2SheetData(clientSubmissions, clientsMap), 'Assessment 2.0');
+  appendSheet(XLSX, wb, buildAssessment2SheetData(clientSubmissions, clientsMap), 'Assessment 2.0');
 
   // Sheet 6: Assessment 3.0
-  appendSheet(wb, buildAssessment3SheetData(clientSubmissions, clientsMap), 'Assessment 3.0');
+  appendSheet(XLSX, wb, buildAssessment3SheetData(clientSubmissions, clientsMap), 'Assessment 3.0');
 
   // Sheet 7: Assessment 4.0
-  appendSheet(wb, buildAssessment4SheetData(clientSubmissions, clientsMap), 'Assessment 4.0');
+  appendSheet(XLSX, wb, buildAssessment4SheetData(clientSubmissions, clientsMap), 'Assessment 4.0');
 
   // Sheet 8: Assessment 5.0
-  appendSheet(wb, buildAssessment5SheetData(clientSubmissions, clientsMap), 'Assessment 5.0');
+  appendSheet(XLSX, wb, buildAssessment5SheetData(clientSubmissions, clientsMap), 'Assessment 5.0');
 
   // Sheet 9: Feedback
-  appendSheet(wb, buildFeedbackSheetData(clientSubmissions, clientsMap), 'Feedback');
+  appendSheet(XLSX, wb, buildFeedbackSheetData(clientSubmissions, clientsMap), 'Feedback');
 
   // Sheet 10: Counsellor Assignment History
-  appendSheet(wb, buildAssignmentsSheetData(clientAssignments, clientsMap), 'Assignment History');
+  appendSheet(XLSX, wb, buildAssignmentsSheetData(clientAssignments, clientsMap), 'Assignment History');
 
   // Sheet 11: Case Notes
-  appendSheet(wb, buildCaseNotesSheetData(clientNotes, clientsMap), 'Case Notes');
+  appendSheet(XLSX, wb, buildCaseNotesSheetData(clientNotes, clientsMap), 'Case Notes');
 
   // Sheet 12: Assessment Summary
-  appendSheet(wb, buildAssessmentSummarySheetData(clientSubmissions, clientsMap), 'Assessment Summary');
+  appendSheet(XLSX, wb, buildAssessmentSummarySheetData(clientSubmissions, clientsMap), 'Assessment Summary');
 
   const safeName = (client.fullName || client.firstName || 'Client').replace(/[^a-zA-Z0-9]/g, '_');
   const filename = `GamblePause-Client-${client.id}-${safeName}-${new Date().toISOString().slice(0, 10)}.xlsx`;
@@ -1219,7 +1271,8 @@ export interface AnalystExportOptions {
  * Includes Executive KPI Summary, Filtered Client Caseload (privacy-compliant, de-identified),
  * Pathway Progression Funnel, and Geographic Distribution.
  */
-export function exportAnalystReportExcel(options: AnalystExportOptions): void {
+export async function exportAnalystReportExcel(options: AnalystExportOptions): Promise<void> {
+  const XLSX = await loadXLSX();
   const { clients, metrics, filters, generatedBy } = options;
   const now = new Date();
   const timestampStr = now.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
@@ -1252,7 +1305,7 @@ export function exportAnalystReportExcel(options: AnalystExportOptions): void {
     ['High / Severe Risk Caseload', metrics.highRiskCount ?? 0, 'Clients assessed at high or severe gambling risk'],
     ['Pathway Completion Rate', metrics.totalClients > 0 ? `${((metrics.completedClients / metrics.totalClients) * 100).toFixed(1)}%` : '0%', 'Completed pathways vs enrolled genuine clients'],
   ];
-  appendSheet(wb, summaryData, 'Executive Summary');
+  appendSheet(XLSX, wb, summaryData, 'Executive Summary');
 
   // 2. Client Caseload Sheet (De-identified & Privacy-Preserving)
   const clientHeaders = [
@@ -1278,7 +1331,7 @@ export function exportAnalystReportExcel(options: AnalystExportOptions): void {
     c.riskLevel || 'Not Assessed',
     c.gender || 'Not specified',
     typeof c.age === 'number' ? c.age : (c.age || 'N/A'),
-    c.country || 'Nigeria',
+    getClientDisplayCountry(c),
     c.state || 'Not specified',
     c.totalAssessmentsCompleted || 0,
     c.currentStageName || 'Stage 1 — Registration',
@@ -1288,7 +1341,7 @@ export function exportAnalystReportExcel(options: AnalystExportOptions): void {
     c.assignedCounsellorName || 'Unassigned',
     c.registrationDate ? new Date(c.registrationDate).toISOString().slice(0, 10) : 'N/A',
   ]);
-  appendSheet(wb, [clientHeaders, ...clientRows], 'Client Caseload');
+  appendSheet(XLSX, wb, [clientHeaders, ...clientRows], 'Client Caseload');
 
   // 3. Pathway Progression Funnel Sheet
   const stageDefinitions = [
@@ -1309,7 +1362,7 @@ export function exportAnalystReportExcel(options: AnalystExportOptions): void {
     const dropoff = total > 0 ? (((total - reached) / total) * 100).toFixed(1) + '%' : '0.0%';
     return [s.name, reached, rate, dropoff];
   });
-  appendSheet(wb, [progressionHeaders, ...progressionRows], 'Pathway Progression');
+  appendSheet(XLSX, wb, [progressionHeaders, ...progressionRows], 'Pathway Progression');
 
   // 4. Geographic Demographics Sheet
   const stateCounts: Record<string, number> = {};
@@ -1325,7 +1378,7 @@ export function exportAnalystReportExcel(options: AnalystExportOptions): void {
       count,
       total > 0 ? ((count / total) * 100).toFixed(1) + '%' : '0.0%',
     ]);
-  appendSheet(wb, [geoHeaders, ...geoRows], 'Geographic Distribution');
+  appendSheet(XLSX, wb, [geoHeaders, ...geoRows], 'Geographic Distribution');
 
   const fileDate = now.toISOString().slice(0, 10);
   const filename = `GamblePause-Analyst-Report-${fileDate}.xlsx`;
@@ -1370,7 +1423,8 @@ export function exportAnalystReportCSV(options: AnalystExportOptions): string {
 
   const escapeCSV = (val: any) => {
     if (val === undefined || val === null) return '""';
-    const str = String(val).replace(/"/g, '""');
+    const safeVal = sanitizeSpreadsheetCell(typeof val === 'number' ? val : String(val));
+    const str = String(safeVal).replace(/"/g, '""');
     return `"${str}"`;
   };
 
@@ -1380,7 +1434,7 @@ export function exportAnalystReportCSV(options: AnalystExportOptions): string {
     escapeCSV(c.riskLevel || 'Not Assessed'),
     escapeCSV(c.gender || 'Not specified'),
     escapeCSV(c.age ?? 'N/A'),
-    escapeCSV(c.country || 'Nigeria'),
+    escapeCSV(getClientDisplayCountry(c)),
     escapeCSV(c.state || 'Not specified'),
     escapeCSV(c.totalAssessmentsCompleted ?? 0),
     escapeCSV(c.currentStageName || 'Stage 1 — Registration'),
@@ -1467,7 +1521,7 @@ function calculateClinicalObservations(metrics: AnalystExportOptions['metrics'],
  * Safe client-side PDF file downloader with dual fallback.
  * Uses doc.save() first, then Blob Object URL to guarantee reliable download in iframe environments.
  */
-function downloadPdfDocument(doc: jsPDF, filename: string): void {
+function downloadPdfDocument(doc: JsPDFInstance, filename: string): void {
   try {
     doc.save(filename);
   } catch (err) {
@@ -1495,6 +1549,7 @@ function downloadPdfDocument(doc: jsPDF, filename: string): void {
  * pathway progression, risk breakdown, observations, and supporting client tables.
  */
 export async function exportAnalystReportPDF(options: AnalystExportOptions): Promise<void> {
+  const { jsPDF, autoTable } = await loadPDF();
   const { clients, metrics, filters, generatedBy } = options;
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
@@ -1890,6 +1945,7 @@ export async function exportAnalystReportPDF(options: AnalystExportOptions): Pro
  * A high-level, publication-quality briefing formatted for clinical directors, board, and donors.
  */
 export async function exportExecutiveSummaryPDF(options: AnalystExportOptions): Promise<void> {
+  const { jsPDF, autoTable } = await loadPDF();
   const { clients, metrics, filters, generatedBy } = options;
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();

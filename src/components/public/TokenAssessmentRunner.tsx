@@ -27,10 +27,25 @@ export const TokenAssessmentRunner: React.FC<TokenAssessmentRunnerProps> = ({ to
   } | null>(null);
 
   useEffect(() => {
+    let isMounted = true;
     setIsLoading(true);
-    const res = dataService.resolveSecureToken(token);
-    setResolution(res);
-    setIsLoading(false);
+    dataService
+      .resolveSecureTokenAsync(token)
+      .then((res) => {
+        if (isMounted) {
+          setResolution(res);
+          setIsLoading(false);
+        }
+      })
+      .catch(() => {
+        if (isMounted) {
+          setResolution({ valid: false, error: 'Unable to validate assessment link right now.' });
+          setIsLoading(false);
+        }
+      });
+    return () => {
+      isMounted = false;
+    };
   }, [token]);
 
   if (isLoading) {

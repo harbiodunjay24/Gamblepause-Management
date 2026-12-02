@@ -27,7 +27,6 @@ import {
   Check,
   ShieldAlert,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import {
   MigrationService,
   AUTHORIZED_MIGRATION_ADMIN,
@@ -253,7 +252,8 @@ export const HistoricalClientMigration: React.FC<HistoricalClientMigrationProps>
     }
   };
 
-  const handleDownloadTemplate = () => {
+  const handleDownloadTemplate = async () => {
+    const XLSX = await import('xlsx');
     const headers = [
       'Full Name',
       'Age',
@@ -543,8 +543,9 @@ export const HistoricalClientMigration: React.FC<HistoricalClientMigrationProps>
     }
   };
 
-  const handleDownloadReport = () => {
+  const handleDownloadReport = async () => {
     if (!finalReport) return;
+    const XLSX = await import('xlsx');
     const rows = finalReport.results.map((r) => ({
       Row: r.rowIndex,
       Name: r.name,

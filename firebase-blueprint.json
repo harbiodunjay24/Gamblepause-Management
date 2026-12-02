@@ -10,6 +10,7 @@
         "name": "string",
         "role": "string (Super Admin | Counsellor | Analyst / Viewer)",
         "phone": "string",
+        "country": "string",
         "assignedClientsCount": "number",
         "active": "boolean",
         "createdAt": "timestamp"
@@ -28,6 +29,7 @@
         "email": "string",
         "state": "string",
         "location": "string",
+        "country": "string",
         "occupation": "string",
         "maritalStatus": "string",
         "howHeard": "string",
@@ -41,7 +43,12 @@
         "nextAssessmentName": "string",
         "nextAssessmentDueDate": "timestamp",
         "assignedCounsellorId": "string",
+        "assignedCounsellorAuthUid": "string",
         "assignedCounsellorName": "string",
+        "assignmentStatus": "string (assigned | unassigned_no_active_counsellor | pending_super_admin_assignment | reassigned)",
+        "assignmentUpdatedAt": "timestamp",
+        "assignmentNote": "string",
+        "registrationRequestId": "string",
         "lastActivityDate": "timestamp",
         "totalAssessmentsCompleted": "number",
         "totalAssessmentsOverdue": "number",
@@ -103,8 +110,10 @@
         "clientId": "string",
         "clientName": "string",
         "previousCounsellorId": "string",
+        "previousCounsellorAuthUid": "string",
         "previousCounsellorName": "string",
         "newCounsellorId": "string",
+        "newCounsellorAuthUid": "string",
         "newCounsellorName": "string",
         "changedById": "string",
         "changedByName": "string",
@@ -156,8 +165,23 @@
         "details": "string"
       }
     },
+    "staff": {
+      "description": "Counsellors, staff, analysts, and administrator directory records",
+      "fields": {
+        "id": "string",
+        "authUid": "string",
+        "name": "string",
+        "email": "string",
+        "phone": "string",
+        "country": "string",
+        "role": "string (Super Admin | Counsellor | Analyst / Viewer | Staff)",
+        "assignedClientsCount": "number",
+        "active": "boolean",
+        "status": "string (Active | Deactivated | Removed)"
+      }
+    },
     "settings": {
-      "description": "System-wide notification timing, provider settings, and organization details",
+      "description": "System-wide configuration (settings/app) and atomic sequence counters (settings/counters)",
       "fields": {
         "organizationName": "string",
         "supportPhone": "string",
@@ -166,7 +190,47 @@
         "smsProvider": "string",
         "reminder1DelayHours": "number",
         "reminder2DelayDays": "number",
-        "overdueThresholdDays": "number"
+        "overdueThresholdDays": "number",
+        "assessmentAccessMode": "string (scheduled | testing)",
+        "clientSeq": "number",
+        "roundRobinLastCounsellorId": "string",
+        "roundRobinLastCounsellorName": "string",
+        "roundRobinAssignedCount": "number",
+        "roundRobinLastAssignedAt": "timestamp"
+      }
+    },
+    "registrationLocks": {
+      "description": "Transactional idempotency locks keyed by authUid or registrationRequestId to guarantee concurrency-safe single registration",
+      "fields": {
+        "lockId": "string",
+        "clientId": "string",
+        "authUid": "string",
+        "registrationRequestId": "string",
+        "assignedCounsellorId": "string",
+        "createdAt": "timestamp"
+      }
+    },
+    "bulkAssignmentJobs": {
+      "description": "Persistent resumable batch job checkpoints and verified final reports for Super Admin bulk counsellor assignment",
+      "fields": {
+        "jobId": "string",
+        "status": "string (pending | running | completed | partially_completed | failed)",
+        "verified": "boolean",
+        "initiatedBy": "map",
+        "startedAt": "timestamp",
+        "updatedAt": "timestamp",
+        "completedAt": "timestamp",
+        "batchSize": "number",
+        "totalBatches": "number",
+        "completedBatches": "number",
+        "nextIndex": "number",
+        "previouslyUnassignedCount": "number",
+        "processedCount": "number",
+        "successCount": "number",
+        "skippedCount": "number",
+        "failureCount": "number",
+        "planItems": "array of maps",
+        "finalReport": "map"
       }
     }
   }
